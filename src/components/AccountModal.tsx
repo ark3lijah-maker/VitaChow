@@ -1,6 +1,11 @@
 import { Check, Cloud, CloudOff, Loader2, LogOut, RefreshCw, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { SyncStatus } from '../hooks/useVitaChowState';
+import {
+  isIOSDevice,
+  isSameOriginAuthDomain,
+  isStandalonePWA,
+} from '../firebase/firebaseClient';
 
 interface AccountModalProps {
   open: boolean;
@@ -88,6 +93,16 @@ export function AccountModal({
               coins, and cosmetics across devices. Your locally logged data is preserved
               automatically on first sign-in.
             </p>
+
+            {isIOSDevice() && isStandalonePWA() && !isSameOriginAuthDomain() && (
+              <div className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 leading-relaxed">
+                You are using the iPhone Home Screen app. If Google sign-in closes or fails, open{' '}
+                <span className="font-mono text-amber-100">
+                  {typeof window !== 'undefined' ? window.location.hostname : 'this site'}
+                </span>{' '}
+                in Safari to sign in, or configure same-origin auth on Vercel.
+              </div>
+            )}
 
             {authError && (
               <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-3">

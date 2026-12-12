@@ -34,9 +34,13 @@ import {
   auth,
   buildDayLogPayload,
   buildUserAccountPayload,
+  consumeRedirectSignIn,
   db,
   formatFirestoreErrorMessage,
   handleFirestoreError,
+  isIOSDevice,
+  isSameOriginAuthDomain,
+  isStandalonePWA,
   OperationType,
   sanitizeProfileForFirestore,
   signInWithGoogle,
@@ -170,6 +174,28 @@ export interface DailyShopState {
   dailyDropRarity?: 'none' | 'mythic' | 'legendary' | 'both';
 }
 
+export type UndoActionKind = 'water' | 'steps' | 'food';
+
+export interface UndoActionSummary {
+  kind: UndoActionKind;
+  label: string;
+  meal?: MealType;
+}
+
+interface UndoRecord {
+  kind: UndoActionKind;
+  date: string;
+  label: string;
+  meal?: MealType;
+  prevWaterMl?: number;
+  prevSteps?: number;
+  prevEntries?: FoodEntry[];
+  charId: string;
+  xpDelta: number;
+  addedMeals: MealType[];
+  addedBonusGoals: ('water' | 'steps' | 'calories')[];
+}
+
 export interface MysteryRollOutcome {
   rolledRarity: 'legendary' | 'mythic' | 'epic' | 'rare' | 'common';
   item: CosmeticItem;
@@ -182,6 +208,7 @@ export interface MysteryRollOutcome {
 export function useVitaChowState() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [cloudReady, setCloudReady] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
@@ -208,6 +235,13 @@ export function useVitaChowState() {
   const flushingRef = useRef(false);
 
   const hydratedUidRef = useRef<string | null>(null);
+  const authSessionSeqRef = useRef(0);
+  const undoStacksRef = useRef<Record<UndoActionKind, UndoRecord[]>>({
+    water: [],
+    steps: [],
+    food: [],
+  });
+  const [undoVersion, setUndoVersion] = useState(0);
 
   // Persist locally immediately (0ms lag), guarded against writing guest state into a newly signed-in uid key
   useEffect(() => {
@@ -357,8 +391,23 @@ export function useVitaChowState() {
   // Firebase Auth listener + Instant Cache & Parallel Cloud Hydration
   useEffect(() => {
     let active = true;
+
+    consumeRedirectSignIn().catch((err) => {
+      if (!active) return;
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setAuthError(
+          `Domain "${host}" is not authorized in Firebase Auth. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      } else if (err instanceof Error && err.message) {
+        setAuthError(err.message);
+      }
+    });
+
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       if (!active) return;
+      const sessionSeq = ++authSessionSeqRef.current;
 
       if (flushTimerRef.current) {
         window.clearTimeout(flushTimerRef.current);
@@ -367,11 +416,14 @@ export function useVitaChowState() {
 
       setAuthUser(user);
       setAuthReady(true);
+      setCloudReady(false);
       setAuthError(null);
       cloudHydratedRef.current = false;
       accountDirtyRef.current = false;
       dirtyDatesRef.current.clear();
       knownCloudDatesRef.current.clear();
+      undoStacksRef.current = { water: [], steps: [], food: [] };
+      setUndoVersion((v) => v + 1);
 
       if (!user) {
         hydratedUidRef.current = null;
@@ -409,7 +461,7 @@ export function useVitaChowState() {
           }),
         ]);
 
-        if (!active) return;
+        if (!active || authSessionSeqRef.current !== sessionSeq) return;
 
         if (userSnap && userSnap.exists()) {
           accountExistsInCloudRef.current = true;
@@ -456,6 +508,7 @@ export function useVitaChowState() {
 
           setState(hydrated);
           cloudHydratedRef.current = true;
+          setCloudReady(true);
           setSyncStatus('synced');
           setLastSyncedAt(Date.now());
         } else {
@@ -501,13 +554,14 @@ export function useVitaChowState() {
             }
           }
 
-          if (!active) return;
+          if (!active || authSessionSeqRef.current !== sessionSeq) return;
           cloudHydratedRef.current = true;
+          setCloudReady(true);
           setSyncStatus('synced');
           setLastSyncedAt(Date.now());
         }
       } catch (err) {
-        if (!active) return;
+        if (!active || authSessionSeqRef.current !== sessionSeq) return;
         setSyncStatus('error');
         setAuthError(formatFirestoreErrorMessage(err));
       }
@@ -522,7 +576,7 @@ export function useVitaChowState() {
   // Real-time cross-device onSnapshot listeners (strictly guarded against pending echoes & dirty local drafts)
   const uid = authUser?.uid ?? null;
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!authReady || !uid || !cloudReady) return;
 
     const userRef = doc(db, 'users', uid);
     const unsubUser = onSnapshot(
@@ -609,20 +663,41 @@ export function useVitaChowState() {
       unsubUser();
       unsubDay();
     };
-  }, [authReady, uid, selectedDate]);
+  }, [authReady, uid, cloudReady, selectedDate]);
 
   const loginWithGoogle = useCallback(async (): Promise<boolean> => {
     if (loggingIn) return false;
     setAuthError(null);
     setLoggingIn(true);
+    const startedAt = Date.now();
     try {
-      await signInWithGoogle();
-      return true;
+      const user = await signInWithGoogle();
+      return Boolean(user);
     } catch (err) {
       const code = (err as { code?: string })?.code;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`
+        );
         return false;
       }
+
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        // If popup failed/closed on Vercel or iOS Home Screen PWA, explain why instead of failing silently
+        if (isIOSDevice() && isStandalonePWA() && !isSameOriginAuthDomain()) {
+          setAuthError(
+            'iOS Home Screen apps block cross-site sign-in popups. Open this page in Safari to sign in, or configure same-origin auth on Vercel.'
+          );
+        } else if (Date.now() - startedAt < 2500 && !host.endsWith('.run.app') && host !== 'localhost') {
+          setAuthError(
+            `Sign-in window closed or rejected. Make sure "${host}" is added to Firebase Console → Authentication → Settings → Authorized domains.`
+          );
+        }
+        return false;
+      }
+
       if (code === 'auth/popup-blocked') {
         setAuthError('Popup was blocked by your browser. Please allow popups for VitaChow and try again.');
         return false;
@@ -828,7 +903,10 @@ export function useVitaChowState() {
   ]);
 
   const awardXpAndSync = useCallback(
-    (updatedLog: DayLog) => {
+    (
+      updatedLog: DayLog,
+      undoDraft?: Omit<UndoRecord, 'date' | 'charId' | 'xpDelta' | 'addedMeals' | 'addedBonusGoals'>
+    ) => {
       const prev = latestStateRef.current;
       const charId = prev.activeCharacterId;
       const currentXp = prev.characterXpMap[charId] || 0;
@@ -836,11 +914,14 @@ export function useVitaChowState() {
 
       const mealsRewarded = [...updatedLog.mealsRewarded];
       const bonusGoalsRewarded = [...updatedLog.bonusGoalsRewarded];
+      const addedMeals: MealType[] = [];
+      const addedBonusGoals: ('water' | 'steps' | 'calories')[] = [];
 
       const mealTypesPresent = new Set(updatedLog.entries.map((e) => e.meal));
       (['breakfast', 'lunch', 'dinner', 'snacks'] as MealType[]).forEach((m) => {
         if (mealTypesPresent.has(m) && !mealsRewarded.includes(m)) {
           mealsRewarded.push(m);
+          addedMeals.push(m);
           xpGain += 25;
         }
       });
@@ -850,6 +931,7 @@ export function useVitaChowState() {
         !bonusGoalsRewarded.includes('water')
       ) {
         bonusGoalsRewarded.push('water');
+        addedBonusGoals.push('water');
         xpGain += 25;
       }
 
@@ -858,6 +940,7 @@ export function useVitaChowState() {
         !bonusGoalsRewarded.includes('steps')
       ) {
         bonusGoalsRewarded.push('steps');
+        addedBonusGoals.push('steps');
         xpGain += 35;
       }
 
@@ -871,11 +954,26 @@ export function useVitaChowState() {
         !bonusGoalsRewarded.includes('calories')
       ) {
         bonusGoalsRewarded.push('calories');
+        addedBonusGoals.push('calories');
         xpGain += 40;
       }
 
       const remainingDailyCap = Math.max(0, 200 - updatedLog.xpEarnedToday);
       const appliedXp = Math.min(xpGain, remainingDailyCap);
+
+      if (undoDraft) {
+        const stack = undoStacksRef.current[undoDraft.kind];
+        stack.push({
+          ...undoDraft,
+          date: updatedLog.date,
+          charId,
+          xpDelta: appliedXp,
+          addedMeals,
+          addedBonusGoals,
+        });
+        if (stack.length > 15) stack.shift();
+        setUndoVersion((v) => v + 1);
+      }
 
       const nextLog: DayLog = {
         ...updatedLog,
@@ -932,30 +1030,56 @@ export function useVitaChowState() {
         id: `food_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         loggedAt: new Date().toISOString(),
       };
-      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const baseLog =
+        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
       const updatedLog: DayLog = {
         ...baseLog,
         entries: [...baseLog.entries, fullEntry],
       };
-      awardXpAndSync(updatedLog);
+      awardXpAndSync(updatedLog, {
+        kind: 'food',
+        label: `Added ${entry.name}`,
+        meal: entry.meal,
+        prevEntries: baseLog.entries,
+      });
     },
-    [selectedDate, state.logsByDate, awardXpAndSync]
+    [selectedDate, awardXpAndSync]
   );
 
   const removeFoodEntry = useCallback(
     (entryId: string) => {
+      const baseLog = latestStateRef.current.logsByDate[selectedDate];
+      if (!baseLog) return;
+      const targetEntry = baseLog.entries.find((e) => e.id === entryId);
+      if (!targetEntry) return;
+
+      const stack = undoStacksRef.current.food;
+      stack.push({
+        kind: 'food',
+        date: selectedDate,
+        label: `Removed ${targetEntry.name}`,
+        meal: targetEntry.meal,
+        prevEntries: baseLog.entries,
+        charId: latestStateRef.current.activeCharacterId,
+        xpDelta: 0,
+        addedMeals: [],
+        addedBonusGoals: [],
+      });
+      if (stack.length > 15) stack.shift();
+      setUndoVersion((v) => v + 1);
+
       dirtyDatesRef.current.add(selectedDate);
       scheduleCloudFlush(850);
       setState((prev) => {
-        const baseLog = prev.logsByDate[selectedDate];
-        if (!baseLog) return prev;
+        const currLog = prev.logsByDate[selectedDate];
+        if (!currLog) return prev;
         return {
           ...prev,
           logsByDate: {
             ...prev.logsByDate,
             [selectedDate]: {
-              ...baseLog,
-              entries: baseLog.entries.filter((e) => e.id !== entryId),
+              ...currLog,
+              entries: currLog.entries.filter((e) => e.id !== entryId),
             },
           },
         };
@@ -991,42 +1115,75 @@ export function useVitaChowState() {
 
   const addWaterMl = useCallback(
     (deltaMl: number) => {
-      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const baseLog =
+        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const nextWaterMl = Math.max(0, Math.round(baseLog.waterMl + deltaMl));
+      if (nextWaterMl === baseLog.waterMl) return;
+      const diff = nextWaterMl - baseLog.waterMl;
       const updatedLog: DayLog = {
         ...baseLog,
-        waterMl: Math.max(0, Math.round(baseLog.waterMl + deltaMl)),
+        waterMl: nextWaterMl,
       };
-      awardXpAndSync(updatedLog);
+      awardXpAndSync(updatedLog, {
+        kind: 'water',
+        label: diff > 0 ? `+${diff} ml` : `${diff} ml`,
+        prevWaterMl: baseLog.waterMl,
+      });
     },
-    [selectedDate, state.logsByDate, awardXpAndSync]
+    [selectedDate, awardXpAndSync]
   );
 
   const setWaterMl = useCallback(
     (exactMl: number) => {
-      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const baseLog =
+        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const nextWaterMl = Math.max(0, Math.round(exactMl));
+      if (nextWaterMl === baseLog.waterMl) return;
       const updatedLog: DayLog = {
         ...baseLog,
-        waterMl: Math.max(0, Math.round(exactMl)),
+        waterMl: nextWaterMl,
       };
-      awardXpAndSync(updatedLog);
+      awardXpAndSync(updatedLog, {
+        kind: 'water',
+        label: `Set to ${nextWaterMl} ml`,
+        prevWaterMl: baseLog.waterMl,
+      });
     },
-    [selectedDate, state.logsByDate, awardXpAndSync]
+    [selectedDate, awardXpAndSync]
   );
 
   const addSteps = useCallback(
-    (deltaSteps: number) => {
+    (deltaSteps: number, recordUndo = true) => {
+      const baseLog =
+        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const nextSteps = Math.max(0, Math.round(baseLog.steps + deltaSteps));
+      if (nextSteps === baseLog.steps) return;
+
+      if (recordUndo) {
+        const diff = nextSteps - baseLog.steps;
+        awardXpAndSync(
+          { ...baseLog, steps: nextSteps },
+          {
+            kind: 'steps',
+            label: diff > 0 ? `+${diff} steps` : `${diff} steps`,
+            prevSteps: baseLog.steps,
+          }
+        );
+        return;
+      }
+
       dirtyDatesRef.current.add(selectedDate);
       scheduleCloudFlush(1500);
       setState((prev) => {
-        const baseLog = prev.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
-        const nextSteps = Math.max(0, Math.round(baseLog.steps + deltaSteps));
-        const nextLog: DayLog = { ...baseLog, steps: nextSteps };
+        const currLog = prev.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+        const updatedSteps = Math.max(0, Math.round(currLog.steps + deltaSteps));
+        const nextLog: DayLog = { ...currLog, steps: updatedSteps };
 
         const charId = prev.activeCharacterId;
         const currentXp = prev.characterXpMap[charId] || 0;
         const bonusGoalsRewarded = [...nextLog.bonusGoalsRewarded];
         let appliedXp = 0;
-        if (nextSteps >= (prev.profile.stepGoal || 8000) && !bonusGoalsRewarded.includes('steps')) {
+        if (updatedSteps >= (prev.profile.stepGoal || 8000) && !bonusGoalsRewarded.includes('steps')) {
           const capLeft = Math.max(0, 200 - nextLog.xpEarnedToday);
           appliedXp = Math.min(35, capLeft);
           bonusGoalsRewarded.push('steps');
@@ -1050,16 +1207,120 @@ export function useVitaChowState() {
         };
       });
     },
-    [selectedDate, scheduleCloudFlush]
+    [selectedDate, awardXpAndSync, scheduleCloudFlush]
   );
 
   const setExactSteps = useCallback(
     (exactSteps: number) => {
-      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
-      awardXpAndSync({ ...baseLog, steps: Math.max(0, Math.round(exactSteps)) });
+      const baseLog =
+        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const nextSteps = Math.max(0, Math.round(exactSteps));
+      if (nextSteps === baseLog.steps) return;
+      awardXpAndSync(
+        { ...baseLog, steps: nextSteps },
+        {
+          kind: 'steps',
+          label: `Set to ${nextSteps} steps`,
+          prevSteps: baseLog.steps,
+        }
+      );
     },
-    [selectedDate, state.logsByDate, awardXpAndSync]
+    [selectedDate, awardXpAndSync]
   );
+
+  const undoAction = useCallback(
+    (kind: UndoActionKind) => {
+      const stack = undoStacksRef.current[kind];
+      let idx = -1;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].date === selectedDate) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx === -1) return;
+
+      const [record] = stack.splice(idx, 1);
+      setUndoVersion((v) => v + 1);
+
+      dirtyDatesRef.current.add(record.date);
+      if (record.xpDelta > 0) accountDirtyRef.current = true;
+      scheduleCloudFlush(850);
+
+      setState((curr) => {
+        const currLog = curr.logsByDate[record.date] ?? createEmptyDayLog(record.date);
+        const restoredLog: DayLog = {
+          ...currLog,
+          waterMl:
+            record.kind === 'water' && typeof record.prevWaterMl === 'number'
+              ? record.prevWaterMl
+              : currLog.waterMl,
+          steps:
+            record.kind === 'steps' && typeof record.prevSteps === 'number'
+              ? record.prevSteps
+              : currLog.steps,
+          entries:
+            record.kind === 'food' && Array.isArray(record.prevEntries)
+              ? record.prevEntries
+              : currLog.entries,
+          mealsRewarded:
+            record.addedMeals.length > 0
+              ? currLog.mealsRewarded.filter((m) => !record.addedMeals.includes(m))
+              : currLog.mealsRewarded,
+          bonusGoalsRewarded:
+            record.addedBonusGoals.length > 0
+              ? currLog.bonusGoalsRewarded.filter(
+                  (g) => !(record.addedBonusGoals as string[]).includes(g)
+                )
+              : currLog.bonusGoalsRewarded,
+          xpEarnedToday: Math.max(0, currLog.xpEarnedToday - record.xpDelta),
+        };
+
+        const nextCharacterXpMap =
+          record.xpDelta > 0
+            ? {
+                ...curr.characterXpMap,
+                [record.charId]: Math.max(
+                  0,
+                  (curr.characterXpMap[record.charId] || 0) - record.xpDelta
+                ),
+              }
+            : curr.characterXpMap;
+
+        return {
+          ...curr,
+          logsByDate: {
+            ...curr.logsByDate,
+            [record.date]: restoredLog,
+          },
+          characterXpMap: nextCharacterXpMap,
+        };
+      });
+    },
+    [selectedDate, scheduleCloudFlush]
+  );
+
+  const undoByKind = useMemo(() => {
+    const getLatestForDate = (kind: UndoActionKind): UndoActionSummary | null => {
+      const stack = undoStacksRef.current[kind];
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].date === selectedDate) {
+          return {
+            kind,
+            label: stack[i].label,
+            meal: stack[i].meal,
+          };
+        }
+      }
+      return null;
+    };
+    return {
+      water: getLatestForDate('water'),
+      steps: getLatestForDate('steps'),
+      food: getLatestForDate('food'),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDate, undoVersion]);
 
   const selectCharacter = useCallback(
     (characterId: string) => {
@@ -1192,6 +1453,8 @@ export function useVitaChowState() {
     setWaterMl,
     addSteps,
     setExactSteps,
+    undoByKind,
+    undoAction,
     selectCharacter,
     toggleShowCosmetics,
     purchaseCosmetic,

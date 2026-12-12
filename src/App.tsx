@@ -54,6 +54,8 @@ export default function App() {
     setWaterMl,
     addSteps,
     setExactSteps,
+    undoByKind,
+    undoAction,
     selectCharacter,
     toggleShowCosmetics,
     purchaseCosmetic,
@@ -243,6 +245,8 @@ export default function App() {
             onSetWaterMl={setWaterMl}
             onAddSteps={addSteps}
             onSetExactSteps={setExactSteps}
+            undoByKind={undoByKind}
+            onUndoAction={undoAction}
             onOpenScannerForMeal={openScannerForMeal}
             onOpenCharacterTab={() => setActiveTab('character')}
           />

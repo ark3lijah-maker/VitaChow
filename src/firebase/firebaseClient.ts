@@ -1,8 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -15,11 +17,43 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { DayLog, UserProfile } from '../types/nutrition';
 
-const app = initializeApp(firebaseConfig);
+const customAuthDomain =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN
+    ? String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN)
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '')
+    : '';
+
+const effectiveFirebaseConfig = customAuthDomain
+  ? { ...firebaseConfig, authDomain: customAuthDomain }
+  : firebaseConfig;
+
+const app = initializeApp(effectiveFirebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /iphone|ipad|ipod/i.test(navigator.userAgent);
+}
+
+export function isStandalonePWA(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  return (
+    nav.standalone === true ||
+    (typeof window.matchMedia === 'function' &&
+      window.matchMedia('(display-mode: standalone)').matches)
+  );
+}
+
+export function isSameOriginAuthDomain(): boolean {
+  if (typeof window === 'undefined') return false;
+  return effectiveFirebaseConfig.authDomain.toLowerCase() === window.location.host.toLowerCase();
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -84,9 +118,36 @@ async function testConnection() {
 }
 testConnection();
 
-export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+export async function consumeRedirectSignIn(): Promise<User | null> {
+  try {
+    const cred = await getRedirectResult(auth);
+    return cred?.user ?? null;
+  } catch (err) {
+    throw err;
+  }
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  // On iOS Home Screen PWA with same-origin authDomain configured, redirect stays inside the app seamlessly.
+  if (isIOSDevice() && isStandalonePWA() && isSameOriginAuthDomain()) {
+    await signInWithRedirect(auth, googleProvider);
+    return null;
+  }
+
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') &&
+      isSameOriginAuthDomain()
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function signOutUser(): Promise<void> {

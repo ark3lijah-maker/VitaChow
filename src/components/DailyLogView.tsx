@@ -10,6 +10,7 @@ import {
   Plus,
   ScanLine,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import type {
   CharacterAvatarSpec,
@@ -21,6 +22,7 @@ import type {
   NutritionTargets,
   UserProfile,
 } from '../types/nutrition';
+import type { UndoActionKind, UndoActionSummary } from '../hooks/useVitaChowState';
 import {
   getCharacterLevelProgress,
   XP_PER_LEVEL,
@@ -58,8 +60,10 @@ interface DailyLogViewProps {
   onUpdateFoodServings: (entryId: string, servings: number) => void;
   onAddWaterMl: (deltaMl: number) => void;
   onSetWaterMl: (exactMl: number) => void;
-  onAddSteps: (deltaSteps: number) => void;
+  onAddSteps: (deltaSteps: number, recordUndo?: boolean) => void;
   onSetExactSteps: (exactSteps: number) => void;
+  undoByKind: Record<UndoActionKind, UndoActionSummary | null>;
+  onUndoAction: (kind: UndoActionKind) => void;
   onOpenScannerForMeal: (meal: MealType) => void;
   onOpenCharacterTab: () => void;
 }
@@ -117,11 +121,15 @@ export function DailyLogView({
   onSetWaterMl,
   onAddSteps,
   onSetExactSteps,
+  undoByKind,
+  onUndoAction,
   onOpenScannerForMeal,
   onOpenCharacterTab,
 }: DailyLogViewProps) {
   const handleRemove = onRemoveFoodEntry;
-  const { sensor, startTracking, stopTracking } = useStepCounter(onAddSteps);
+  const { sensor, startTracking, stopTracking } = useStepCounter((delta) =>
+    onAddSteps(delta, false)
+  );
   const [quickMeal, setQuickMeal] = useState<MealType | null>(null);
   const [quickName, setQuickName] = useState('');
   const [quickCals, setQuickCals] = useState(250);
@@ -380,6 +388,21 @@ export function DailyLogView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* 4 Dedicated Meal Sections */}
         <div className="lg:col-span-8 space-y-3">
+          {undoByKind.food && (
+            <div className="bg-[#121318] border border-zinc-800/80 rounded-xl px-3.5 py-2 flex items-center justify-between gap-3">
+              <span className="text-xs text-zinc-400 truncate">
+                {undoByKind.food.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => onUndoAction('food')}
+                className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-emerald-400" />
+                Take Back
+              </button>
+            </div>
+          )}
           {MEALS.map((meal) => {
             const entries = dayLog.entries.filter((e) => e.meal === meal.id);
             const mealCals = Math.round(
@@ -620,21 +643,34 @@ export function DailyLogView({
                 <Droplets className="w-4 h-4 text-sky-400" />
                 <h3 className="text-sm font-semibold text-zinc-100">Water Tracker</h3>
               </div>
-              <div className="flex items-center p-0.5 bg-zinc-900 border border-zinc-800 rounded-lg">
-                {(['ml', 'oz'] as const).map((unit) => (
+              <div className="flex items-center gap-1.5">
+                {undoByKind.water && (
                   <button
-                    key={unit}
                     type="button"
-                    onClick={() => switchTrackerUnit(unit)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                      profile.waterUnit === unit
-                        ? 'bg-zinc-800 text-sky-300'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
+                    onClick={() => onUndoAction('water')}
+                    title={`Take back: ${undoByKind.water.label}`}
+                    className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] font-medium text-zinc-300 hover:text-zinc-100 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                   >
-                    {unit}
+                    <Undo2 className="w-3 h-3 text-sky-400" />
+                    Undo
                   </button>
-                ))}
+                )}
+                <div className="flex items-center p-0.5 bg-zinc-900 border border-zinc-800 rounded-lg">
+                  {(['ml', 'oz'] as const).map((unit) => (
+                    <button
+                      key={unit}
+                      type="button"
+                      onClick={() => switchTrackerUnit(unit)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                        profile.waterUnit === unit
+                          ? 'bg-zinc-800 text-sky-300'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {unit}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -662,24 +698,31 @@ export function DailyLogView({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {(isOz
                 ? [
-                    { label: '+8 oz', deltaMl: ozToMl(8) },
-                    { label: '+16 oz', deltaMl: ozToMl(16) },
-                    { label: '-8 oz', deltaMl: -ozToMl(8) },
+                    { label: '+8 oz', deltaMl: ozToMl(8), isSubtract: false },
+                    { label: '+16 oz', deltaMl: ozToMl(16), isSubtract: false },
+                    { label: '-8 oz', deltaMl: -ozToMl(8), isSubtract: true },
+                    { label: '-16 oz', deltaMl: -ozToMl(16), isSubtract: true },
                   ]
                 : [
-                    { label: '+250 ml', deltaMl: 250 },
-                    { label: '+500 ml', deltaMl: 500 },
-                    { label: '-250 ml', deltaMl: -250 },
+                    { label: '+250 ml', deltaMl: 250, isSubtract: false },
+                    { label: '+500 ml', deltaMl: 500, isSubtract: false },
+                    { label: '-250 ml', deltaMl: -250, isSubtract: true },
+                    { label: '-500 ml', deltaMl: -500, isSubtract: true },
                   ]
               ).map((btn) => (
                 <button
                   key={btn.label}
                   type="button"
+                  disabled={btn.isSubtract && dayLog.waterMl <= 0}
                   onClick={() => onAddWaterMl(btn.deltaMl)}
-                  className="py-1.5 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-mono-num text-zinc-200 transition-colors"
+                  className={`py-1.5 px-2 rounded-lg border text-xs font-mono-num transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    btn.isSubtract
+                      ? 'bg-zinc-950/80 hover:bg-zinc-900 border-zinc-800/80 text-zinc-300'
+                      : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200'
+                  }`}
                 >
                   {btn.label}
                 </button>
@@ -730,6 +773,18 @@ export function DailyLogView({
                 </button>
                 <button
                   type="button"
+                  disabled={dayLog.waterMl <= 0 || intakeAmount <= 0}
+                  onClick={() =>
+                    onAddWaterMl(
+                      -(intakeInputUnit === 'oz' ? ozToMl(intakeAmount) : Math.round(intakeAmount))
+                    )
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap"
+                >
+                  - Take
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     onSetWaterMl(
                       intakeInputUnit === 'oz' ? ozToMl(intakeAmount) : Math.round(intakeAmount)
@@ -760,18 +815,31 @@ export function DailyLogView({
                 <Footprints className="w-4 h-4 text-emerald-400" />
                 <h3 className="text-sm font-semibold text-zinc-100">Step Counter</h3>
               </div>
-              <button
-                type="button"
-                onClick={() => (sensor.tracking ? stopTracking() : startTracking())}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                  sensor.tracking
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                    : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-zinc-700'
-                }`}
-              >
-                <Activity className="w-3.5 h-3.5" />
-                {sensor.tracking ? 'Tracking Live' : 'Track Steps'}
-              </button>
+              <div className="flex items-center gap-1.5">
+                {undoByKind.steps && (
+                  <button
+                    type="button"
+                    onClick={() => onUndoAction('steps')}
+                    title={`Take back: ${undoByKind.steps.label}`}
+                    className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] font-medium text-zinc-300 hover:text-zinc-100 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3 h-3 text-emerald-400" />
+                    Undo
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => (sensor.tracking ? stopTracking() : startTracking())}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    sensor.tracking
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-zinc-700'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  {sensor.tracking ? 'Tracking Live' : 'Track Steps'}
+                </button>
+              </div>
             </div>
 
             <div className="flex items-baseline justify-between">
@@ -805,17 +873,32 @@ export function DailyLogView({
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              {[500, 1000, 2500].map((amt) => (
-                <button
-                  key={amt}
-                  type="button"
-                  onClick={() => onAddSteps(amt)}
-                  className="py-1.5 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-mono-num text-zinc-200 transition-colors"
-                >
-                  +{amt}
-                </button>
-              ))}
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-3 gap-2">
+                {[500, 1000, 2500].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => onAddSteps(amt)}
+                    className="py-1.5 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-mono-num text-zinc-200 transition-colors"
+                  >
+                    +{amt}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {[500, 1000, 2500].map((amt) => (
+                  <button
+                    key={-amt}
+                    type="button"
+                    disabled={dayLog.steps <= 0}
+                    onClick={() => onAddSteps(-amt)}
+                    className="py-1.5 px-2 rounded-lg bg-zinc-950/80 hover:bg-zinc-900 disabled:opacity-40 disabled:cursor-not-allowed border border-zinc-800/80 text-xs font-mono-num text-zinc-300 transition-colors"
+                  >
+                    -{amt}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-1">
