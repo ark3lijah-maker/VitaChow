@@ -669,7 +669,6 @@ export function useVitaChowState() {
     if (loggingIn) return false;
     setAuthError(null);
     setLoggingIn(true);
-    const startedAt = Date.now();
     try {
       const user = await signInWithGoogle();
       return Boolean(user);
@@ -688,11 +687,11 @@ export function useVitaChowState() {
         // If popup failed/closed on Vercel or iOS Home Screen PWA, explain why instead of failing silently
         if (isIOSDevice() && isStandalonePWA() && !isSameOriginAuthDomain()) {
           setAuthError(
-            'iOS Home Screen apps block cross-site sign-in popups. Open this page in Safari to sign in, or configure same-origin auth on Vercel.'
+            `iPhone Home Screen apps block cross-site sign-in popups, and "${host}" must be authorized in Firebase Authentication. Open ${host} in Safari to sign in, or set VITE_FIREBASE_AUTH_DOMAIN=${host} on Vercel.`
           );
-        } else if (Date.now() - startedAt < 2500 && !host.endsWith('.run.app') && host !== 'localhost') {
+        } else if (!host.endsWith('.run.app') && host !== 'localhost') {
           setAuthError(
-            `Sign-in window closed or rejected. Make sure "${host}" is added to Firebase Console → Authentication → Settings → Authorized domains.`
+            `Sign-in did not complete. Make sure "${host}" is added in Firebase Console → Authentication → Settings → Authorized domains.`
           );
         }
         return false;
