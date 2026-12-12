@@ -69,7 +69,6 @@ export function CharacterProfileView({
   onRollMysteryGear,
 }: CharacterProfileViewProps) {
   const [subTab, setSubTab] = useState<'roster' | 'shop' | 'milestones' | 'wardrobe'>('roster');
-  const [previewStageLevel, setPreviewStageLevel] = useState<number | null>(null);
   const [rosterFilter, setRosterFilter] = useState<'all' | 'heroes' | 'companions' | 'beasts'>('all');
   const [trialCosmeticId, setTrialCosmeticId] = useState<string | null>(null);
   const [vaultFilter, setVaultFilter] = useState<'all' | 'mythic' | 'legendary'>('all');
@@ -78,11 +77,6 @@ export function CharacterProfileView({
 
   const activeXp = characterXpMap[activeCharacter.id] || 0;
   const activeProgress = getCharacterLevelProgress(activeXp);
-
-  // Preview XP when user clicks a level tier (Lv 5, 10, ..., 50)
-  const displayXp =
-    previewStageLevel !== null ? (previewStageLevel - 1) * XP_PER_LEVEL : activeXp;
-  const displayLevel = getCharacterLevelProgress(displayXp).level;
 
   const trialItem = useMemo(() => {
     if (!trialCosmeticId) return null;
@@ -145,7 +139,7 @@ export function CharacterProfileView({
           <div className="lg:col-span-4 flex flex-col items-center bg-zinc-950/70 border border-zinc-800/80 rounded-2xl p-4">
             <CharacterAvatarCanvas
               character={activeCharacter}
-              xp={displayXp}
+              xp={activeXp}
               equippedCosmetics={equippedList}
               showCosmetics={showCosmetics}
               size={136}
@@ -164,28 +158,6 @@ export function CharacterProfileView({
                 {showCosmetics ? <Eye className="w-3.5 h-3.5 text-emerald-400" /> : <EyeOff className="w-3.5 h-3.5" />}
                 {showCosmetics ? 'Cosmetics Visible' : 'Cosmetics Hidden'}
               </button>
-              {activeCharacter.isMysticalAnimal && activeCharacter.lv50PixelGrid && (
-                <button
-                  type="button"
-                  onClick={() => setPreviewStageLevel(previewStageLevel === 50 ? null : 50)}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                    previewStageLevel === 50
-                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/60'
-                      : 'bg-zinc-900 text-amber-300 border-zinc-700 hover:border-amber-500/50'
-                  }`}
-                >
-                  {previewStageLevel === 50 ? 'Showing Lv 50 Adult' : 'Preview Lv 50 Adult'}
-                </button>
-              )}
-              {previewStageLevel !== null && (
-                <button
-                  type="button"
-                  onClick={() => setPreviewStageLevel(null)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                >
-                  Reset Preview
-                </button>
-              )}
             </div>
 
             {trialItem && (
@@ -214,7 +186,7 @@ export function CharacterProfileView({
                   {activeCharacter.isMysticalAnimal ? ' · Mystical Animal' : ''}
                 </div>
                 <h2 className="text-xl font-semibold text-zinc-50 mt-0.5">
-                  {displayLevel >= 50 && activeCharacter.lv50Name
+                  {activeProgress.level >= 50 && activeCharacter.lv50Name
                     ? activeCharacter.lv50Name
                     : activeCharacter.name}
                 </h2>
@@ -236,9 +208,7 @@ export function CharacterProfileView({
             <div className="bg-zinc-900/60 border border-zinc-800/70 rounded-xl p-3">
               <div className="flex items-center justify-between text-xs mb-1.5">
                 <span className="font-medium text-zinc-200">
-                  {previewStageLevel !== null
-                    ? `Previewing Level ${displayLevel}`
-                    : `Level ${activeProgress.level} / 50`}
+                  {`Level ${activeProgress.level} / 50`}
                 </span>
                 <span className="font-mono-num text-zinc-400">
                   {activeProgress.isMaxLevel
@@ -257,40 +227,33 @@ export function CharacterProfileView({
             {/* 10 Progression Stages (Levels 5, 10, 15, 20, 25, 30, 35, 40, 45, 50) */}
             <div>
               <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-                <span>Visual Evolution Tiers (click any tier to preview)</span>
+                <span>Visual Evolution Tiers</span>
                 <span className="font-mono-num">Every 5 levels</span>
               </div>
               <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
                 {PROGRESSION_MILESTONE_LEVELS.map((lv) => {
                   const unlocked = activeProgress.level >= lv;
-                  const isPreview = previewStageLevel === lv;
                   const stageSpec = activeCharacter.progressionStages.find((s) => s.level === lv);
                   return (
-                    <button
+                    <div
                       key={lv}
-                      type="button"
-                      onClick={() => setPreviewStageLevel(isPreview ? null : lv)}
                       title={stageSpec ? `Lv ${lv}: ${stageSpec.title} — ${stageSpec.visualUpgrade}` : `Lv ${lv}`}
                       className={`py-2 px-1 rounded-lg border text-center transition-colors ${
-                        isPreview
-                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                          : unlocked
+                        unlocked
                           ? 'bg-zinc-900 border-zinc-700 text-zinc-100'
-                          : 'bg-zinc-950/60 border-zinc-800/70 text-zinc-500 hover:border-zinc-700'
+                          : 'bg-zinc-950/60 border-zinc-800/70 text-zinc-500'
                       }`}
                     >
                       <div className="text-xs font-mono-num font-semibold">Lv {lv}</div>
                       <div className="text-[10px] truncate px-0.5 mt-0.5">
-                        {unlocked ? 'Unlocked' : 'Preview'}
+                        {unlocked ? 'Unlocked' : 'Locked'}
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
               {(() => {
-                const shownLv =
-                  previewStageLevel ??
-                  (activeProgress.unlockedStageLevel > 0 ? activeProgress.unlockedStageLevel : 5);
+                const shownLv = activeProgress.unlockedStageLevel > 0 ? activeProgress.unlockedStageLevel : 5;
                 const spec = activeCharacter.progressionStages.find((s) => s.level === shownLv);
                 if (!spec) return null;
                 return (
@@ -309,15 +272,6 @@ export function CharacterProfileView({
                         {spec.visualUpgrade}
                       </p>
                     </div>
-                    {previewStageLevel !== null && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewStageLevel(null)}
-                        className="text-[11px] font-medium text-zinc-400 hover:text-zinc-200 px-2 py-1 rounded bg-zinc-900 border border-zinc-800 shrink-0 transition-colors"
-                      >
-                        Reset Preview
-                      </button>
-                    )}
                   </div>
                 );
               })()}
@@ -388,7 +342,6 @@ export function CharacterProfileView({
                 type="button"
                 onClick={() => {
                   onSelectCharacter(char.id);
-                  setPreviewStageLevel(null);
                 }}
                 className={`text-left rounded-xl p-3 border transition-colors flex flex-col items-center gap-2 ${
                   isActive
