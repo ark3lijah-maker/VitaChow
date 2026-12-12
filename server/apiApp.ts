@@ -15,11 +15,61 @@ import {
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
 const MAX_BASE64_LENGTH = 10 * 1024 * 1024; // ~7.5MB binary
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
+const OPENROUTER_MODELS = [
+  'google/gemma-4-31b-it:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'openrouter/free',
+];
+
+const GROQ_VISION_MODELS = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-16e-instruct',
+];
+
+const GROQ_TEXT_MODELS = [
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+];
+
+function isRealSecret(val: string | undefined): val is string {
+  return Boolean(val && val.trim() && val.trim() !== 'MY_GEMINI_API_KEY');
+}
+
+function resolveAiKeys(): {
+  openrouterKey: string | null;
+  groqKey: string | null;
+  geminiKey: string | null;
+} {
+  let openrouterKey = isRealSecret(process.env.OPENROUTER_API_KEY)
+    ? process.env.OPENROUTER_API_KEY.trim()
+    : null;
+  let groqKey = isRealSecret(process.env.GROQ_API_KEY)
+    ? process.env.GROQ_API_KEY.trim()
+    : null;
+  let geminiKey = isRealSecret(process.env.GEMINI_API_KEY)
+    ? process.env.GEMINI_API_KEY.trim()
+    : null;
+
+  // Support pasting an OpenRouter (sk-or-...) or Groq (gsk_...) key into AI_API_KEY or GEMINI_API_KEY
+  const extraKey = isRealSecret(process.env.AI_API_KEY) ? process.env.AI_API_KEY.trim() : null;
+  for (const candidate of [extraKey, geminiKey]) {
+    if (!candidate) continue;
+    if (candidate.startsWith('sk-or-') && !openrouterKey) {
+      openrouterKey = candidate;
+      if (candidate === geminiKey) geminiKey = null;
+    } else if (candidate.startsWith('gsk_') && !groqKey) {
+      groqKey = candidate;
+      if (candidate === geminiKey) geminiKey = null;
+    } else if (candidate.startsWith('AIza') && !geminiKey) {
+      geminiKey = candidate;
+    }
   }
+
+  return { openrouterKey, groqKey, geminiKey };
+}
+
+function getGeminiClient(apiKey: string | null): GoogleGenAI | null {
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -28,6 +78,124 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const unfenced = withoutThink
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(unfenced);
+    if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+  } catch {
+    // try slicing outermost braces
+  }
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = unfenced.slice(firstBrace, lastBrace + 1);
+    const parsed = JSON.parse(sliced);
+    if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+  }
+  throw new Error('AI returned an invalid JSON response. Please try again.');
+}
+
+async function callOpenAiCompatibleJson(options: {
+  endpoint: string;
+  apiKey: string;
+  models: string[];
+  extraHeaders?: Record<string, string>;
+  systemInstruction: string;
+  userPrompt: string;
+  imageBase64?: string;
+  mimeType?: string;
+  providerLabel: string;
+}): Promise<Record<string, unknown>> {
+  const userContent: Array<
+    { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+  > = [];
+
+  if (options.imageBase64 && options.mimeType) {
+    userContent.push({
+      type: 'image_url',
+      image_url: { url: `data:${options.mimeType};base64,${options.imageBase64}` },
+    });
+  }
+  userContent.push({ type: 'text', text: options.userPrompt });
+
+  let lastStatus = 500;
+  let lastError = `${options.providerLabel} request failed.`;
+
+  for (const model of options.models) {
+    try {
+      const resp = await fetch(options.endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${options.apiKey}`,
+          ...(options.extraHeaders || {}),
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: options.systemInstruction },
+            { role: 'user', content: userContent },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.2,
+          max_tokens: 3200,
+        }),
+        signal: AbortSignal.timeout(35000),
+      });
+
+      const bodyText = await resp.text();
+      if (!resp.ok) {
+        lastStatus = resp.status;
+        try {
+          const parsedErr = JSON.parse(bodyText) as { error?: { message?: string } | string };
+          lastError =
+            typeof parsedErr?.error === 'string'
+              ? parsedErr.error
+              : parsedErr?.error?.message || `${options.providerLabel} error (${resp.status})`;
+        } catch {
+          lastError = bodyText.slice(0, 180) || `${options.providerLabel} error (${resp.status})`;
+        }
+        // Invalid key shouldn't retry other models on the same provider
+        if (resp.status === 401 || resp.status === 403) {
+          throw Object.assign(new Error(lastError), { status: resp.status });
+        }
+        continue;
+      }
+
+      const payload = JSON.parse(bodyText) as {
+        choices?: Array<{ message?: { content?: unknown } }>;
+      };
+      const rawContent = payload.choices?.[0]?.message?.content;
+      const contentStr =
+        typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent
+                .map((part) => (typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+                .join('')
+            : '';
+      if (!contentStr.trim()) {
+        lastStatus = 502;
+        lastError = `${options.providerLabel} returned an empty response.`;
+        continue;
+      }
+      return extractJsonObject(contentStr);
+    } catch (err) {
+      const errStatus = (err as { status?: number })?.status;
+      if (errStatus === 401 || errStatus === 403) throw err;
+      lastError = err instanceof Error ? err.message : lastError;
+      if (errStatus) lastStatus = errStatus;
+    }
+  }
+
+  throw Object.assign(new Error(lastError), { status: lastStatus });
 }
 
 // USDA FoodData Central Nutrient ID mapping -> VitaChow standardized units
@@ -546,16 +714,25 @@ export function registerApiRoutes(app: Express): void {
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'vitachow' });
+    const keys = resolveAiKeys();
+    res.json({
+      ok: true,
+      service: 'vitachow',
+      aiProviders: {
+        openrouter: Boolean(keys.openrouterKey),
+        groq: Boolean(keys.groqKey),
+        gemini: Boolean(keys.geminiKey),
+      },
+    });
   });
 
   app.post('/api/ai/analyze-meal', async (req: Request, res: Response) => {
     try {
-      const ai = getGeminiClient();
-      if (!ai) {
+      const { openrouterKey, groqKey, geminiKey } = resolveAiKeys();
+      if (!openrouterKey && !groqKey && !geminiKey) {
         return res.status(503).json({
           error:
-            'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets (AI Studio) or Environment Variables (Vercel).',
+            'No AI API key configured. Add OPENROUTER_API_KEY (free, no billing required) or GROQ_API_KEY or GEMINI_API_KEY in Vercel Environment Variables (or Settings > Secrets).',
         });
       }
 
@@ -601,8 +778,6 @@ export function registerApiRoutes(app: Express): void {
         return res.status(400).json({ error: 'Provide a meal description or meal photo to analyze.' });
       }
 
-      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-
       if (hasImage) {
         if (typeof mimeType !== 'string' || !ALLOWED_IMAGE_MIMES.has(mimeType)) {
           return res.status(400).json({ error: 'Unsupported image format. Use JPEG, PNG, or WebP.' });
@@ -610,12 +785,6 @@ export function registerApiRoutes(app: Express): void {
         if ((imageBase64 as string).length > MAX_BASE64_LENGTH) {
           return res.status(413).json({ error: 'Image is too large. Please upload an image under 7MB.' });
         }
-        parts.push({
-          inlineData: {
-            mimeType,
-            data: imageBase64 as string,
-          },
-        });
       }
 
       const contextLines: string[] = [];
@@ -639,32 +808,130 @@ export function registerApiRoutes(app: Express): void {
         ? `Examine this meal photo carefully using visual portion cues (plate/bowl dimensions, thickness, overlap, oil sheen, sauces, garnishes). Combine the visual evidence with any user-provided details below—ALWAYS treat the user's stated food types, ingredient swaps (e.g. turkey vs beef, cauliflower rice, almond milk, low-fat cheese), cooking method/oils, and exact g/oz weights as authoritative over ambiguous visual guesses. Decompose the meal into EVERY visible and likely hidden cooking ingredient with realistic cooked/edible gram weights, clean USDA SR Legacy search queries, and full USDA-calibrated calorie, macro, and 18-micronutrient profiles per ingredient.${contextBlock}`
         : `Decompose this meal into EVERY individual ingredient (including cooking oil, butter, dressings, sauces, cheese, or garnishes) with realistic edible gram weights aligned to cooked/prepared weight. Provide both exact USDA FoodData Central search keywords (usdaQuery) and full USDA SR Legacy calibrated macro & all-18 micronutrient values for each ingredient's gram weight.${contextBlock}`;
 
-      parts.push({ text: promptText });
+      const systemInstruction =
+        'You are a registered clinical dietitian and USDA FoodData Central food composition analyst. Always break multi-item meals into individual base ingredients using edible weight in grams (never round carelessly, account for cooked vs raw density and hidden cooking fats/sauces). When both a photo and user clarifications are provided, follow the user clarifications for ingredient identity, swaps, cooking method, and weights while using the photo for remaining visual components. Ensure macros match Atwater energy (4 kcal/g protein, 4 kcal/g net carbs, 2 kcal/g fiber, 9 kcal/g fat) and never return negative values.';
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          systemInstruction:
-            'You are a registered clinical dietitian and USDA FoodData Central food composition analyst. Always break multi-item meals into individual base ingredients using edible weight in grams (never round carelessly, account for cooked vs raw density and hidden cooking fats/sauces). When both a photo and user clarifications are provided, follow the user clarifications for ingredient identity, swaps, cooking method, and weights while using the photo for remaining visual components. Ensure macros match Atwater energy (4 kcal/g protein, 4 kcal/g net carbs, 2 kcal/g fiber, 9 kcal/g fat) and never return negative values.',
-          responseMimeType: 'application/json',
-          responseSchema: mealAnalysisSchema,
-        },
-      });
+      const jsonSchemaInstruction = `Return ONLY a single valid JSON object with this exact structure (all numbers >= 0):
+{
+  "name": "string (concise meal title)",
+  "servingSize": "string (e.g. '1 plate (420g)')",
+  "confidence": "high | medium | low",
+  "notes": "string (brief portion/cooking assumptions)",
+  "ingredients": [
+    {
+      "name": "string",
+      "usdaQuery": "string (clean 2-4 word USDA SR Legacy food name, e.g. 'chicken breast grilled', 'jasmine rice cooked', 'olive oil')",
+      "grams": number,
+      "calories": number,
+      "protein": number,
+      "carbs": number,
+      "fat": number,
+      "fiber": number,
+      "sugar": number,
+      "micros": {
+        "vitaminA": number, "vitaminC": number, "vitaminD": number, "vitaminE": number,
+        "vitaminK": number, "vitaminB1": number, "vitaminB2": number, "vitaminB3": number,
+        "vitaminB5": number, "vitaminB6": number, "folate": number, "vitaminB12": number,
+        "calcium": number, "magnesium": number, "potassium": number, "iron": number,
+        "zinc": number, "sodium": number
+      }
+    }
+  ]
+}`;
 
-      const raw = (response.text ?? '').trim();
-      if (!raw) {
-        return res.status(502).json({ error: 'AI returned an empty response. Please try again.' });
+      type ProviderTask = () => Promise<Record<string, unknown>>;
+      const providers: ProviderTask[] = [];
+
+      if (openrouterKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: openrouterKey,
+            models: OPENROUTER_MODELS,
+            extraHeaders: {
+              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
+              'X-Title': 'VitaChow',
+            },
+            systemInstruction: `${systemInstruction}\n\n${jsonSchemaInstruction}`,
+            userPrompt: promptText,
+            imageBase64: hasImage ? (imageBase64 as string) : undefined,
+            mimeType: hasImage ? (mimeType as string) : undefined,
+            providerLabel: 'OpenRouter',
+          })
+        );
       }
 
-      const parsed = JSON.parse(raw) as {
+      if (groqKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: groqKey,
+            models: hasImage ? GROQ_VISION_MODELS : GROQ_TEXT_MODELS,
+            systemInstruction: `${systemInstruction}\n\n${jsonSchemaInstruction}`,
+            userPrompt: promptText,
+            imageBase64: hasImage ? (imageBase64 as string) : undefined,
+            mimeType: hasImage ? (mimeType as string) : undefined,
+            providerLabel: 'Groq',
+          })
+        );
+      }
+
+      if (geminiKey) {
+        providers.push(async () => {
+          const ai = getGeminiClient(geminiKey);
+          if (!ai) throw new Error('Gemini client unavailable.');
+          const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+          if (hasImage) {
+            parts.push({
+              inlineData: {
+                mimeType: mimeType as string,
+                data: imageBase64 as string,
+              },
+            });
+          }
+          parts.push({ text: promptText });
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: { parts },
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: mealAnalysisSchema,
+            },
+          });
+          const raw = (response.text ?? '').trim();
+          if (!raw) {
+            throw Object.assign(new Error('AI returned an empty response. Please try again.'), {
+              status: 502,
+            });
+          }
+          return JSON.parse(raw) as Record<string, unknown>;
+        });
+      }
+
+      type ParsedMealResult = {
         name?: string;
         servingSize?: string;
         confidence?: string;
         notes?: string;
         ingredients?: Array<Record<string, unknown>>;
       };
+      let parsed: ParsedMealResult | null = null;
+      let lastErr: unknown = null;
+
+      for (const runProvider of providers) {
+        try {
+          parsed = (await runProvider()) as ParsedMealResult;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!parsed) {
+        throw lastErr || new Error('Failed to analyze meal.');
+      }
 
       const rawIngredients = Array.isArray(parsed.ingredients) ? parsed.ingredients.slice(0, 20) : [];
       const groundedIngredients = await Promise.all(
@@ -735,11 +1002,11 @@ export function registerApiRoutes(app: Express): void {
 
   app.post('/api/ai/read-barcode', async (req: Request, res: Response) => {
     try {
-      const ai = getGeminiClient();
-      if (!ai) {
+      const { openrouterKey, groqKey, geminiKey } = resolveAiKeys();
+      if (!openrouterKey && !groqKey && !geminiKey) {
         return res.status(503).json({
           error:
-            'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets (AI Studio) or Environment Variables (Vercel).',
+            'No AI API key configured. Add OPENROUTER_API_KEY (free, no billing required) or GROQ_API_KEY or GEMINI_API_KEY in Vercel Environment Variables (or Settings > Secrets).',
         });
       }
       const { imageBase64, mimeType } = req.body as { imageBase64?: unknown; mimeType?: unknown };
@@ -755,29 +1022,88 @@ export function registerApiRoutes(app: Express): void {
         return res.status(413).json({ error: 'Image is too large.' });
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data: imageBase64 } },
-            {
-              text: 'Read the UPC or EAN numeric barcode digits visible in this image. Return JSON with barcode (digits only string, or empty if none found).',
-            },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              barcode: { type: Type.STRING },
-            },
-            required: ['barcode'],
-          },
-        },
-      });
+      const barcodePrompt =
+        'Read the UPC or EAN numeric barcode digits visible in this image. Return ONLY valid JSON with key "barcode" (digits-only string, or empty string if none found).';
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      type BarcodeTask = () => Promise<Record<string, unknown>>;
+      const providers: BarcodeTask[] = [];
+
+      if (openrouterKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: openrouterKey,
+            models: OPENROUTER_MODELS,
+            extraHeaders: {
+              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
+              'X-Title': 'VitaChow',
+            },
+            systemInstruction: 'You read product barcodes and return strict JSON: {"barcode":"digits"}.',
+            userPrompt: barcodePrompt,
+            imageBase64,
+            mimeType,
+            providerLabel: 'OpenRouter',
+          })
+        );
+      }
+
+      if (groqKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: groqKey,
+            models: GROQ_VISION_MODELS,
+            systemInstruction: 'You read product barcodes and return strict JSON: {"barcode":"digits"}.',
+            userPrompt: barcodePrompt,
+            imageBase64,
+            mimeType,
+            providerLabel: 'Groq',
+          })
+        );
+      }
+
+      if (geminiKey) {
+        providers.push(async () => {
+          const ai = getGeminiClient(geminiKey);
+          if (!ai) throw new Error('Gemini client unavailable.');
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                { inlineData: { mimeType, data: imageBase64 } },
+                { text: barcodePrompt },
+              ],
+            },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  barcode: { type: Type.STRING },
+                },
+                required: ['barcode'],
+              },
+            },
+          });
+          return JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+        });
+      }
+
+      let parsed: Record<string, unknown> | null = null;
+      let lastErr: unknown = null;
+      for (const runProvider of providers) {
+        try {
+          parsed = await runProvider();
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!parsed) {
+        throw lastErr || new Error('Could not read barcode from image.');
+      }
+
       const digits = String(parsed.barcode || '').replace(/\D/g, '');
       return res.json({ barcode: digits });
     } catch (error) {
