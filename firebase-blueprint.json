@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "User nutrition profile, 42-character XP progression map, coin balance, and cosmetic loadout.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "profile": {
+          "type": "object",
+          "description": "User metabolic profile, weight goal rate, macro ratios, water unit, step goal, and birthday."
+        },
+        "activeCharacterId": {
+          "type": "string",
+          "description": "Currently selected companion ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "characterXpMap": {
+          "type": "object",
+          "description": "Independent XP progress (0..49000) keyed by character ID."
+        },
+        "coins": {
+          "type": "integer",
+          "description": "Earned VitaChow coins."
+        },
+        "unlockedCosmetics": {
+          "type": "array",
+          "description": "List of unlocked cosmetic item IDs."
+        },
+        "equippedCosmetics": {
+          "type": "object",
+          "description": "Equipped cosmetic IDs keyed by slot (head, shoulders, eyewear, aura)."
+        },
+        "showCosmetics": {
+          "type": "boolean",
+          "description": "Whether equipped cosmetics are visibly rendered on the character."
+        },
+        "bonusStreakDays": {
+          "type": "integer",
+          "description": "Optional streak offset."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "profile",
+        "activeCharacterId",
+        "characterXpMap",
+        "coins",
+        "unlockedCosmetics",
+        "equippedCosmetics",
+        "showCosmetics",
+        "bonusStreakDays",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DayLog": {
+      "title": "DayLog",
+      "description": "Daily nutrition log entries, water intake, steps, and daily XP/coin caps for a single YYYY-MM-DD date.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the log owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "description": "Calendar date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "entries": {
+          "type": "array",
+          "description": "Logged meal food entries (capped at 80 entries per day)."
+        },
+        "waterMl": {
+          "type": "number",
+          "description": "Total water consumed in milliliters."
+        },
+        "steps": {
+          "type": "integer",
+          "description": "Total steps logged for the day."
+        },
+        "xpEarnedToday": {
+          "type": "integer",
+          "description": "XP earned toward active character today (max 200)."
+        },
+        "mealsRewarded": {
+          "type": "array",
+          "description": "Meal slots that already granted daily XP."
+        },
+        "bonusGoalsRewarded": {
+          "type": "array",
+          "description": "Bonus daily goals (water, steps, calories) that already granted XP."
+        },
+        "coinsAwarded": {
+          "type": "integer",
+          "description": "Daily coins awarded (0..20)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "entries",
+        "waterMl",
+        "steps",
+        "xpEarnedToday",
+        "mealsRewarded",
+        "bonusGoalsRewarded",
+        "coinsAwarded",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private user account state including profile targets, character XP map, coins, and cosmetics."
+    },
+    "/users/{userId}/dayLogs/{dateId}": {
+      "schema": { "$ref": "#/entities/DayLog" },
+      "description": "Per-day nutrition, water, and step logs keyed by YYYY-MM-DD."
+    }
+  }
+}

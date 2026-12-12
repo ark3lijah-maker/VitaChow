@@ -1,0 +1,1169 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import type {
+  CosmeticItem,
+  CosmeticSlot,
+  DayLog,
+  FoodEntry,
+  HolidayEvent,
+  MealType,
+  Micronutrients,
+  UserProfile,
+} from '../types/nutrition';
+import {
+  calculateDailyNutritionTargets,
+  emptyMicronutrients,
+} from '../utils/nutritionCalculator';
+import { ALL_CHARACTERS, MAX_CHARACTER_XP } from '../data/charactersSpec';
+import { COSMETICS_CATALOG } from '../data/cosmeticsCatalog';
+import {
+  auth,
+  buildDayLogPayload,
+  buildUserAccountPayload,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeProfileForFirestore,
+  signInWithGoogle,
+  signOutUser,
+} from '../firebase/firebaseClient';
+
+const GUEST_STORAGE_KEY = 'vitachow_state_v1';
+
+export type SyncStatus = 'local' | 'syncing' | 'synced' | 'error';
+
+export function getTodayDateStr(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export interface PersistedVitaChowState {
+  profile: UserProfile;
+  logsByDate: Record<string, DayLog>;
+  activeCharacterId: string;
+  characterXpMap: Record<string, number>;
+  coins: number;
+  unlockedCosmetics: string[];
+  equippedCosmetics: Partial<Record<CosmeticSlot, string>>;
+  showCosmetics: boolean;
+  bonusStreakDays: number;
+}
+
+const DEFAULT_PROFILE: UserProfile = {
+  name: 'Player',
+  age: 26,
+  gender: 'male',
+  heightCm: 175,
+  weightKg: 72,
+  activityLevel: 'moderate',
+  weightGoalLbsPerWeek: 0,
+  macroRatios: {
+    proteinPct: 30,
+    carbsPct: 40,
+    fatPct: 30,
+  },
+  waterUnit: 'ml',
+  stepGoal: 8000,
+  birthdayMonth: 12,
+  birthdayDay: 7,
+  useImperialUnits: false,
+};
+
+function createEmptyDayLog(date: string): DayLog {
+  return {
+    date,
+    entries: [],
+    waterMl: 0,
+    steps: 0,
+    xpEarnedToday: 0,
+    mealsRewarded: [],
+    bonusGoalsRewarded: [],
+    coinsAwarded: 0,
+  };
+}
+
+function getStorageKey(uid: string | null): string {
+  return uid ? `${GUEST_STORAGE_KEY}_${uid}` : GUEST_STORAGE_KEY;
+}
+
+function loadStateFromStorage(uid: string | null): PersistedVitaChowState {
+  try {
+    const raw = localStorage.getItem(getStorageKey(uid));
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedVitaChowState>;
+      return {
+        profile: { ...DEFAULT_PROFILE, ...(parsed.profile || {}) },
+        logsByDate: parsed.logsByDate || {},
+        activeCharacterId: parsed.activeCharacterId || ALL_CHARACTERS[34].id,
+        characterXpMap: parsed.characterXpMap || {},
+        coins: typeof parsed.coins === 'number' ? parsed.coins : 30,
+        unlockedCosmetics: Array.isArray(parsed.unlockedCosmetics) ? parsed.unlockedCosmetics : [],
+        equippedCosmetics: parsed.equippedCosmetics || {},
+        showCosmetics: typeof parsed.showCosmetics === 'boolean' ? parsed.showCosmetics : true,
+        bonusStreakDays: typeof parsed.bonusStreakDays === 'number' ? parsed.bonusStreakDays : 0,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    profile: DEFAULT_PROFILE,
+    logsByDate: {},
+    activeCharacterId: ALL_CHARACTERS[34].id,
+    characterXpMap: {},
+    coins: 30,
+    unlockedCosmetics: [],
+    equippedCosmetics: {},
+    showCosmetics: true,
+    bonusStreakDays: 0,
+  };
+}
+
+function computeStreakDays(logsByDate: Record<string, DayLog>, bonusStreakDays: number): number {
+  const today = new Date();
+  let count = 0;
+
+  for (let offset = 0; offset < 1200; offset++) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - offset);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+    const log = logsByDate[key];
+    const hasActivity = Boolean(
+      log && (log.entries.length > 0 || log.waterMl > 0 || log.steps > 0)
+    );
+    if (hasActivity) {
+      count++;
+    } else if (offset === 0) {
+      continue;
+    } else {
+      break;
+    }
+  }
+
+  return count + Math.max(0, bonusStreakDays);
+}
+
+export interface DailyShopState {
+  date: string;
+  yearTwoActive: boolean;
+  items: CosmeticItem[];
+  dailyDropRarity?: 'none' | 'mythic' | 'legendary' | 'both';
+}
+
+export interface MysteryRollOutcome {
+  rolledRarity: 'legendary' | 'mythic' | 'epic' | 'rare' | 'common';
+  item: CosmeticItem;
+  isDuplicate: boolean;
+  refundCoins: number;
+  oddsText: string;
+  rollCostCoins: number;
+}
+
+export function useVitaChowState() {
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+
+  const [state, setState] = useState<PersistedVitaChowState>(() => loadStateFromStorage(null));
+  const [selectedDate, setSelectedDate] = useState<string>(getTodayDateStr);
+  const [dailyShop, setDailyShop] = useState<DailyShopState | null>(null);
+  const [activeHolidays, setActiveHolidays] = useState<HolidayEvent[]>([]);
+  const [recentUnlockBanner, setRecentUnlockBanner] = useState<CosmeticItem | null>(null);
+
+  // Sync coordination refs (prevent echo jitter, lag, and race conditions)
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const authUserRef = useRef<User | null>(null);
+  authUserRef.current = authUser;
+
+  const cloudHydratedRef = useRef(false);
+  const accountExistsInCloudRef = useRef(false);
+  const knownCloudDatesRef = useRef<Set<string>>(new Set());
+  const accountDirtyRef = useRef(false);
+  const dirtyDatesRef = useRef<Set<string>>(new Set());
+  const flushTimerRef = useRef<number | null>(null);
+  const flushingRef = useRef(false);
+
+  // Persist locally immediately (0ms lag)
+  useEffect(() => {
+    try {
+      const key = getStorageKey(authUser?.uid ?? null);
+      localStorage.setItem(key, JSON.stringify(state));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [state, authUser?.uid]);
+
+  // Flush dirty account & dayLogs to Firestore cleanly in a single debounced batch
+  const flushCloudSync = useCallback(async () => {
+    const user = authUserRef.current;
+    if (!user || !user.emailVerified || !cloudHydratedRef.current) return;
+    if (!accountDirtyRef.current && dirtyDatesRef.current.size === 0) return;
+    if (flushingRef.current) return;
+
+    flushingRef.current = true;
+    setSyncStatus('syncing');
+
+    try {
+      const snapState = latestStateRef.current;
+      const uid = user.uid;
+
+      // 1. Sync user account doc first (required before dayLogs writes due to exists() rule)
+      if (accountDirtyRef.current || !accountExistsInCloudRef.current) {
+        const userRef = doc(db, 'users', uid);
+        if (!accountExistsInCloudRef.current) {
+          const payload = buildUserAccountPayload(uid, snapState, true);
+          try {
+            await setDoc(userRef, payload);
+            accountExistsInCloudRef.current = true;
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+          }
+        } else {
+          const fullPayload = buildUserAccountPayload(uid, snapState, false);
+          try {
+            await updateDoc(userRef, {
+              profile: fullPayload.profile,
+              activeCharacterId: fullPayload.activeCharacterId,
+              characterXpMap: fullPayload.characterXpMap,
+              coins: fullPayload.coins,
+              unlockedCosmetics: fullPayload.unlockedCosmetics,
+              equippedCosmetics: fullPayload.equippedCosmetics,
+              showCosmetics: fullPayload.showCosmetics,
+              bonusStreakDays: fullPayload.bonusStreakDays,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+          }
+        }
+        accountDirtyRef.current = false;
+      }
+
+      // 2. Sync only modified dayLogs documents
+      const datesToSync = Array.from(dirtyDatesRef.current);
+      dirtyDatesRef.current.clear();
+
+      for (const dateId of datesToSync) {
+        const dayLog = snapState.logsByDate[dateId];
+        if (!dayLog) continue;
+        const dayRef = doc(db, 'users', uid, 'dayLogs', dateId);
+        const payload = buildDayLogPayload(uid, dayLog);
+
+        if (knownCloudDatesRef.current.has(dateId)) {
+          try {
+            await updateDoc(dayRef, {
+              entries: payload.entries,
+              waterMl: payload.waterMl,
+              steps: payload.steps,
+              xpEarnedToday: payload.xpEarnedToday,
+              mealsRewarded: payload.mealsRewarded,
+              bonusGoalsRewarded: payload.bonusGoalsRewarded,
+              coinsAwarded: payload.coinsAwarded,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            // If deleted remotely, fall back to setDoc
+            try {
+              await setDoc(dayRef, payload);
+              knownCloudDatesRef.current.add(dateId);
+            } catch {
+              handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/dayLogs/${dateId}`);
+            }
+          }
+        } else {
+          try {
+            await setDoc(dayRef, payload);
+            knownCloudDatesRef.current.add(dateId);
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, `users/${uid}/dayLogs/${dateId}`);
+          }
+        }
+      }
+
+      setSyncStatus('synced');
+      setLastSyncedAt(Date.now());
+    } catch {
+      setSyncStatus('error');
+    } finally {
+      flushingRef.current = false;
+      // If mutations happened mid-flight, schedule follow-up flush
+      if (accountDirtyRef.current || dirtyDatesRef.current.size > 0) {
+        if (flushTimerRef.current) window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = window.setTimeout(() => {
+          flushCloudSync();
+        }, 800);
+      }
+    }
+  }, []);
+
+  const scheduleCloudFlush = useCallback(
+    (delayMs = 850) => {
+      if (!authUserRef.current || !cloudHydratedRef.current) return;
+      setSyncStatus('syncing');
+      if (flushTimerRef.current) window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = window.setTimeout(() => {
+        flushCloudSync();
+      }, delayMs);
+    },
+    [flushCloudSync]
+  );
+
+  // Flush pending writes when hiding/leaving tab
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushCloudSync();
+      }
+    };
+    const handlePageHide = () => {
+      flushCloudSync();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushCloudSync]);
+
+  // Firebase Auth listener + Initial Cloud Hydration
+  useEffect(() => {
+    let active = true;
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+
+      if (flushTimerRef.current) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+
+      setAuthUser(user);
+      setAuthReady(true);
+      setAuthError(null);
+      cloudHydratedRef.current = false;
+      accountDirtyRef.current = false;
+      dirtyDatesRef.current.clear();
+      knownCloudDatesRef.current.clear();
+
+      if (!user) {
+        accountExistsInCloudRef.current = false;
+        setSyncStatus('local');
+        setState(loadStateFromStorage(null));
+        return;
+      }
+
+      setSyncStatus('syncing');
+      const uid = user.uid;
+
+      try {
+        const userRef = doc(db, 'users', uid);
+        let userSnap;
+        try {
+          userSnap = await getDoc(userRef);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+        }
+
+        if (!active) return;
+
+        if (userSnap && userSnap.exists()) {
+          accountExistsInCloudRef.current = true;
+          const data = userSnap.data();
+
+          // Fetch recent 45 dayLogs cleanly (bounded query + ownerId filter matching security rules)
+          const logsQuery = query(
+            collection(db, 'users', uid, 'dayLogs'),
+            where('ownerId', '==', uid),
+            limit(45)
+          );
+          let logsSnap;
+          try {
+            logsSnap = await getDocs(logsQuery);
+          } catch (err) {
+            handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayLogs`);
+          }
+
+          if (!active) return;
+
+          const cloudLogs: Record<string, DayLog> = {};
+          logsSnap?.forEach((d) => {
+            const docData = d.data() as DayLog;
+            if (docData?.date) {
+              cloudLogs[docData.date] = {
+                date: docData.date,
+                entries: Array.isArray(docData.entries) ? docData.entries : [],
+                waterMl: Number(docData.waterMl) || 0,
+                steps: Number(docData.steps) || 0,
+                xpEarnedToday: Number(docData.xpEarnedToday) || 0,
+                mealsRewarded: Array.isArray(docData.mealsRewarded) ? docData.mealsRewarded : [],
+                bonusGoalsRewarded: Array.isArray(docData.bonusGoalsRewarded)
+                  ? docData.bonusGoalsRewarded
+                  : [],
+                coinsAwarded: Number(docData.coinsAwarded) || 0,
+              };
+              knownCloudDatesRef.current.add(docData.date);
+            }
+          });
+
+          const hydrated: PersistedVitaChowState = {
+            profile: sanitizeProfileForFirestore({
+              ...DEFAULT_PROFILE,
+              ...(data.profile || {}),
+            }),
+            logsByDate: cloudLogs,
+            activeCharacterId: data.activeCharacterId || ALL_CHARACTERS[34].id,
+            characterXpMap: data.characterXpMap || {},
+            coins: typeof data.coins === 'number' ? data.coins : 30,
+            unlockedCosmetics: Array.isArray(data.unlockedCosmetics)
+              ? data.unlockedCosmetics
+              : [],
+            equippedCosmetics: data.equippedCosmetics || {},
+            showCosmetics:
+              typeof data.showCosmetics === 'boolean' ? data.showCosmetics : true,
+            bonusStreakDays:
+              typeof data.bonusStreakDays === 'number' ? data.bonusStreakDays : 0,
+          };
+
+          setState(hydrated);
+          cloudHydratedRef.current = true;
+          setSyncStatus('synced');
+          setLastSyncedAt(Date.now());
+        } else {
+          // Brand-new cloud account: preserve guest local state & seed cloud cleanly
+          const guestState = loadStateFromStorage(null);
+          const nextProfile = {
+            ...guestState.profile,
+            name:
+              guestState.profile.name === 'Player' && user.displayName
+                ? user.displayName.slice(0, 40)
+                : guestState.profile.name,
+          };
+          const initialCloudState: PersistedVitaChowState = {
+            ...guestState,
+            profile: nextProfile,
+          };
+
+          try {
+            await setDoc(userRef, buildUserAccountPayload(uid, initialCloudState, true));
+            accountExistsInCloudRef.current = true;
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+          }
+
+          // Upload guest dayLogs (up to 30 most recent days)
+          const guestDates = Object.keys(initialCloudState.logsByDate).sort().slice(-30);
+          for (const dateId of guestDates) {
+            const log = initialCloudState.logsByDate[dateId];
+            if (!log) continue;
+            const dayRef = doc(db, 'users', uid, 'dayLogs', dateId);
+            try {
+              await setDoc(dayRef, buildDayLogPayload(uid, log));
+              knownCloudDatesRef.current.add(dateId);
+            } catch (err) {
+              handleFirestoreError(err, OperationType.CREATE, `users/${uid}/dayLogs/${dateId}`);
+            }
+          }
+
+          if (!active) return;
+          setState(initialCloudState);
+          cloudHydratedRef.current = true;
+          setSyncStatus('synced');
+          setLastSyncedAt(Date.now());
+        }
+      } catch (err) {
+        if (!active) return;
+        setSyncStatus('error');
+        setAuthError(err instanceof Error ? err.message : 'Cloud sync initialization failed.');
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubAuth();
+    };
+  }, []);
+
+  // Real-time cross-device onSnapshot listeners (strictly guarded against pending echoes & dirty local drafts)
+  const uid = authUser?.uid ?? null;
+  useEffect(() => {
+    if (!authReady || !uid) return;
+
+    const userRef = doc(db, 'users', uid);
+    const unsubUser = onSnapshot(
+      userRef,
+      (snapshot) => {
+        if (!cloudHydratedRef.current) return;
+        if (snapshot.metadata.hasPendingWrites || accountDirtyRef.current) return;
+        if (!snapshot.exists()) return;
+        const data = snapshot.data();
+
+        setState((prev) => ({
+          ...prev,
+          profile: sanitizeProfileForFirestore({
+            ...DEFAULT_PROFILE,
+            ...(data.profile || {}),
+          }),
+          activeCharacterId: data.activeCharacterId || prev.activeCharacterId,
+          characterXpMap: data.characterXpMap || prev.characterXpMap,
+          coins: typeof data.coins === 'number' ? data.coins : prev.coins,
+          unlockedCosmetics: Array.isArray(data.unlockedCosmetics)
+            ? data.unlockedCosmetics
+            : prev.unlockedCosmetics,
+          equippedCosmetics: data.equippedCosmetics || prev.equippedCosmetics,
+          showCosmetics:
+            typeof data.showCosmetics === 'boolean' ? data.showCosmetics : prev.showCosmetics,
+          bonusStreakDays:
+            typeof data.bonusStreakDays === 'number'
+              ? data.bonusStreakDays
+              : prev.bonusStreakDays,
+        }));
+        setLastSyncedAt(Date.now());
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+      }
+    );
+
+    const dayRef = doc(db, 'users', uid, 'dayLogs', selectedDate);
+    const unsubDay = onSnapshot(
+      dayRef,
+      (snapshot) => {
+        if (!cloudHydratedRef.current) return;
+        if (snapshot.metadata.hasPendingWrites || dirtyDatesRef.current.has(selectedDate)) return;
+        if (!snapshot.exists()) return;
+        knownCloudDatesRef.current.add(selectedDate);
+        const docData = snapshot.data() as DayLog;
+        setState((prev) => ({
+          ...prev,
+          logsByDate: {
+            ...prev.logsByDate,
+            [selectedDate]: {
+              date: selectedDate,
+              entries: Array.isArray(docData.entries) ? docData.entries : [],
+              waterMl: Number(docData.waterMl) || 0,
+              steps: Number(docData.steps) || 0,
+              xpEarnedToday: Number(docData.xpEarnedToday) || 0,
+              mealsRewarded: Array.isArray(docData.mealsRewarded) ? docData.mealsRewarded : [],
+              bonusGoalsRewarded: Array.isArray(docData.bonusGoalsRewarded)
+                ? docData.bonusGoalsRewarded
+                : [],
+              coinsAwarded: Number(docData.coinsAwarded) || 0,
+            },
+          },
+        }));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, `users/${uid}/dayLogs/${selectedDate}`);
+      }
+    );
+
+    return () => {
+      unsubUser();
+      unsubDay();
+    };
+  }, [authReady, uid, selectedDate]);
+
+  const loginWithGoogle = useCallback(async () => {
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    }
+  }, []);
+
+  const logout = useCallback(async () => {
+    setAuthError(null);
+    await flushCloudSync();
+    await signOutUser();
+  }, [flushCloudSync]);
+
+  const targets = useMemo(
+    () => calculateDailyNutritionTargets(state.profile),
+    [state.profile]
+  );
+
+  const streakDays = useMemo(
+    () => computeStreakDays(state.logsByDate, state.bonusStreakDays),
+    [state.logsByDate, state.bonusStreakDays]
+  );
+
+  const currentDayLog: DayLog = useMemo(
+    () => state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate),
+    [state.logsByDate, selectedDate]
+  );
+
+  const dayTotals = useMemo(() => {
+    let calories = 0;
+    let protein = 0;
+    let carbs = 0;
+    let fat = 0;
+    let fiber = 0;
+    let sugar = 0;
+    const micros: Micronutrients = emptyMicronutrients();
+
+    for (const entry of currentDayLog.entries) {
+      const m = entry.servings || 1;
+      calories += entry.calories * m;
+      protein += entry.protein * m;
+      carbs += entry.carbs * m;
+      fat += entry.fat * m;
+      fiber += entry.fiber * m;
+      sugar += entry.sugar * m;
+      (Object.keys(micros) as Array<keyof Micronutrients>).forEach((k) => {
+        micros[k] += (entry.micros?.[k] || 0) * m;
+      });
+    }
+
+    return {
+      calories: Math.round(calories),
+      protein: Math.round(protein * 10) / 10,
+      carbs: Math.round(carbs * 10) / 10,
+      fat: Math.round(fat * 10) / 10,
+      fiber: Math.round(fiber * 10) / 10,
+      sugar: Math.round(sugar * 10) / 10,
+      micros,
+    };
+  }, [currentDayLog.entries]);
+
+  // Fetch daily rotating shop from backend rewards service
+  useEffect(() => {
+    const todayStr = getTodayDateStr();
+    fetch(`/api/rewards/shop?date=${encodeURIComponent(todayStr)}&streak=${streakDays}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: DailyShopState | null) => {
+        if (data && Array.isArray(data.items)) {
+          setDailyShop(data);
+        }
+      })
+      .catch(() => {});
+  }, [streakDays]);
+
+  const syncRewardsWithBackend = useCallback(
+    async (
+      todayLog: DayLog,
+      nextStreak: number,
+      profile: UserProfile,
+      unlocked: string[]
+    ) => {
+      const todayStr = getTodayDateStr();
+      const hasLoggedToday =
+        todayLog.entries.length > 0 || todayLog.waterMl > 0 || todayLog.steps > 0;
+      if (!hasLoggedToday) return;
+
+      const completionPieces = [
+        todayLog.mealsRewarded.length / 4,
+        Math.min(1, todayLog.waterMl / Math.max(1, targets.waterGoalMl)),
+        Math.min(1, todayLog.steps / Math.max(1, profile.stepGoal || 8000)),
+      ];
+      const completionRatio =
+        completionPieces.reduce((a, b) => a + b, 0) / completionPieces.length;
+
+      try {
+        const resp = await fetch('/api/rewards/evaluate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dateStr: todayStr,
+            streakDays: nextStreak,
+            completionRatio,
+            birthdayMonth: profile.birthdayMonth,
+            birthdayDay: profile.birthdayDay,
+            unlockedIds: unlocked,
+          }),
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          dailyCoins: number;
+          activeHolidays: HolidayEvent[];
+          newlyUnlocked: CosmeticItem[];
+        };
+
+        setActiveHolidays(data.activeHolidays || []);
+
+        setState((prev) => {
+          const log = prev.logsByDate[todayStr] ?? createEmptyDayLog(todayStr);
+          const targetCoins = Math.max(log.coinsAwarded, data.dailyCoins);
+          const coinDelta = Math.max(0, targetCoins - log.coinsAwarded);
+          const newUnlockIds = (data.newlyUnlocked || []).map((c) => c.id);
+          const mergedUnlocked = Array.from(
+            new Set([...prev.unlockedCosmetics, ...newUnlockIds])
+          );
+
+          if (data.newlyUnlocked?.length) {
+            setRecentUnlockBanner(data.newlyUnlocked[0]);
+          }
+
+          if (coinDelta === 0 && newUnlockIds.length === 0) return prev;
+
+          accountDirtyRef.current = true;
+          dirtyDatesRef.current.add(todayStr);
+          scheduleCloudFlush(900);
+
+          return {
+            ...prev,
+            coins: prev.coins + coinDelta,
+            unlockedCosmetics: mergedUnlocked,
+            logsByDate: {
+              ...prev.logsByDate,
+              [todayStr]: {
+                ...log,
+                coinsAwarded: targetCoins,
+              },
+            },
+          };
+        });
+      } catch {
+        // silent fallback
+      }
+    },
+    [targets.waterGoalMl, scheduleCloudFlush]
+  );
+
+  // Check active holidays on mount / birthday edit
+  useEffect(() => {
+    const todayStr = getTodayDateStr();
+    fetch('/api/rewards/evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dateStr: todayStr,
+        streakDays,
+        completionRatio: 0,
+        birthdayMonth: state.profile.birthdayMonth,
+        birthdayDay: state.profile.birthdayDay,
+        unlockedIds: state.unlockedCosmetics,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data) return;
+        setActiveHolidays(data.activeHolidays || []);
+        if (Array.isArray(data.newlyUnlocked) && data.newlyUnlocked.length > 0) {
+          setState((prev) => {
+            const added = (data.newlyUnlocked as CosmeticItem[]).map((c) => c.id);
+            const merged = Array.from(new Set([...prev.unlockedCosmetics, ...added]));
+            if (merged.length !== prev.unlockedCosmetics.length) {
+              accountDirtyRef.current = true;
+              scheduleCloudFlush(1000);
+            }
+            return { ...prev, unlockedCosmetics: merged };
+          });
+        }
+      })
+      .catch(() => {});
+  }, [
+    state.profile.birthdayMonth,
+    state.profile.birthdayDay,
+    streakDays,
+    state.unlockedCosmetics,
+    scheduleCloudFlush,
+  ]);
+
+  const awardXpAndSync = useCallback(
+    (updatedLog: DayLog) => {
+      setState((prev) => {
+        const charId = prev.activeCharacterId;
+        const currentXp = prev.characterXpMap[charId] || 0;
+        let xpGain = 0;
+
+        const mealsRewarded = [...updatedLog.mealsRewarded];
+        const bonusGoalsRewarded = [...updatedLog.bonusGoalsRewarded];
+
+        const mealTypesPresent = new Set(updatedLog.entries.map((e) => e.meal));
+        (['breakfast', 'lunch', 'dinner', 'snacks'] as MealType[]).forEach((m) => {
+          if (mealTypesPresent.has(m) && !mealsRewarded.includes(m)) {
+            mealsRewarded.push(m);
+            xpGain += 25;
+          }
+        });
+
+        if (
+          updatedLog.waterMl >= targets.waterGoalMl &&
+          !bonusGoalsRewarded.includes('water')
+        ) {
+          bonusGoalsRewarded.push('water');
+          xpGain += 25;
+        }
+
+        if (
+          updatedLog.steps >= (prev.profile.stepGoal || 8000) &&
+          !bonusGoalsRewarded.includes('steps')
+        ) {
+          bonusGoalsRewarded.push('steps');
+          xpGain += 35;
+        }
+
+        const dayCals = updatedLog.entries.reduce(
+          (sum, e) => sum + e.calories * (e.servings || 1),
+          0
+        );
+        if (
+          dayCals >= targets.targetCalories * 0.85 &&
+          dayCals <= targets.targetCalories * 1.15 &&
+          !bonusGoalsRewarded.includes('calories')
+        ) {
+          bonusGoalsRewarded.push('calories');
+          xpGain += 40;
+        }
+
+        const remainingDailyCap = Math.max(0, 200 - updatedLog.xpEarnedToday);
+        const appliedXp = Math.min(xpGain, remainingDailyCap);
+
+        const nextLog: DayLog = {
+          ...updatedLog,
+          mealsRewarded,
+          bonusGoalsRewarded,
+          xpEarnedToday: updatedLog.xpEarnedToday + appliedXp,
+        };
+
+        const nextLogsByDate = {
+          ...prev.logsByDate,
+          [updatedLog.date]: nextLog,
+        };
+        const nextStreak = computeStreakDays(nextLogsByDate, prev.bonusStreakDays);
+
+        if (appliedXp > 0) accountDirtyRef.current = true;
+        dirtyDatesRef.current.add(updatedLog.date);
+        scheduleCloudFlush(850);
+
+        if (updatedLog.date === getTodayDateStr()) {
+          setTimeout(() => {
+            syncRewardsWithBackend(nextLog, nextStreak, prev.profile, prev.unlockedCosmetics);
+          }, 0);
+        }
+
+        return {
+          ...prev,
+          logsByDate: nextLogsByDate,
+          characterXpMap: {
+            ...prev.characterXpMap,
+            [charId]: Math.min(MAX_CHARACTER_XP, currentXp + appliedXp),
+          },
+        };
+      });
+    },
+    [targets.waterGoalMl, targets.targetCalories, syncRewardsWithBackend, scheduleCloudFlush]
+  );
+
+  const updateProfile = useCallback(
+    (patch: Partial<UserProfile>) => {
+      accountDirtyRef.current = true;
+      scheduleCloudFlush(1000);
+      setState((prev) => ({
+        ...prev,
+        profile: { ...prev.profile, ...patch },
+      }));
+    },
+    [scheduleCloudFlush]
+  );
+
+  const addFoodEntry = useCallback(
+    (entry: Omit<FoodEntry, 'id' | 'loggedAt'>) => {
+      const fullEntry: FoodEntry = {
+        ...entry,
+        id: `food_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        loggedAt: new Date().toISOString(),
+      };
+      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const updatedLog: DayLog = {
+        ...baseLog,
+        entries: [...baseLog.entries, fullEntry],
+      };
+      awardXpAndSync(updatedLog);
+    },
+    [selectedDate, state.logsByDate, awardXpAndSync]
+  );
+
+  const removeFoodEntry = useCallback(
+    (entryId: string) => {
+      dirtyDatesRef.current.add(selectedDate);
+      scheduleCloudFlush(850);
+      setState((prev) => {
+        const baseLog = prev.logsByDate[selectedDate];
+        if (!baseLog) return prev;
+        return {
+          ...prev,
+          logsByDate: {
+            ...prev.logsByDate,
+            [selectedDate]: {
+              ...baseLog,
+              entries: baseLog.entries.filter((e) => e.id !== entryId),
+            },
+          },
+        };
+      });
+    },
+    [selectedDate, scheduleCloudFlush]
+  );
+
+  const updateFoodServings = useCallback(
+    (entryId: string, servings: number) => {
+      const safeServings = Math.max(0.1, Math.min(20, servings));
+      dirtyDatesRef.current.add(selectedDate);
+      scheduleCloudFlush(900);
+      setState((prev) => {
+        const baseLog = prev.logsByDate[selectedDate];
+        if (!baseLog) return prev;
+        return {
+          ...prev,
+          logsByDate: {
+            ...prev.logsByDate,
+            [selectedDate]: {
+              ...baseLog,
+              entries: baseLog.entries.map((e) =>
+                e.id === entryId ? { ...e, servings: safeServings } : e
+              ),
+            },
+          },
+        };
+      });
+    },
+    [selectedDate, scheduleCloudFlush]
+  );
+
+  const addWaterMl = useCallback(
+    (deltaMl: number) => {
+      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const updatedLog: DayLog = {
+        ...baseLog,
+        waterMl: Math.max(0, Math.round(baseLog.waterMl + deltaMl)),
+      };
+      awardXpAndSync(updatedLog);
+    },
+    [selectedDate, state.logsByDate, awardXpAndSync]
+  );
+
+  const setWaterMl = useCallback(
+    (exactMl: number) => {
+      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      const updatedLog: DayLog = {
+        ...baseLog,
+        waterMl: Math.max(0, Math.round(exactMl)),
+      };
+      awardXpAndSync(updatedLog);
+    },
+    [selectedDate, state.logsByDate, awardXpAndSync]
+  );
+
+  const addSteps = useCallback(
+    (deltaSteps: number) => {
+      dirtyDatesRef.current.add(selectedDate);
+      scheduleCloudFlush(1500);
+      setState((prev) => {
+        const baseLog = prev.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+        const nextSteps = Math.max(0, Math.round(baseLog.steps + deltaSteps));
+        const nextLog: DayLog = { ...baseLog, steps: nextSteps };
+
+        const charId = prev.activeCharacterId;
+        const currentXp = prev.characterXpMap[charId] || 0;
+        const bonusGoalsRewarded = [...nextLog.bonusGoalsRewarded];
+        let appliedXp = 0;
+        if (nextSteps >= (prev.profile.stepGoal || 8000) && !bonusGoalsRewarded.includes('steps')) {
+          const capLeft = Math.max(0, 200 - nextLog.xpEarnedToday);
+          appliedXp = Math.min(35, capLeft);
+          bonusGoalsRewarded.push('steps');
+          accountDirtyRef.current = true;
+        }
+
+        return {
+          ...prev,
+          characterXpMap: {
+            ...prev.characterXpMap,
+            [charId]: Math.min(MAX_CHARACTER_XP, currentXp + appliedXp),
+          },
+          logsByDate: {
+            ...prev.logsByDate,
+            [selectedDate]: {
+              ...nextLog,
+              bonusGoalsRewarded,
+              xpEarnedToday: nextLog.xpEarnedToday + appliedXp,
+            },
+          },
+        };
+      });
+    },
+    [selectedDate, scheduleCloudFlush]
+  );
+
+  const setExactSteps = useCallback(
+    (exactSteps: number) => {
+      const baseLog = state.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+      awardXpAndSync({ ...baseLog, steps: Math.max(0, Math.round(exactSteps)) });
+    },
+    [selectedDate, state.logsByDate, awardXpAndSync]
+  );
+
+  const selectCharacter = useCallback(
+    (characterId: string) => {
+      accountDirtyRef.current = true;
+      scheduleCloudFlush(800);
+      setState((prev) => ({ ...prev, activeCharacterId: characterId }));
+    },
+    [scheduleCloudFlush]
+  );
+
+  const toggleShowCosmetics = useCallback(() => {
+    accountDirtyRef.current = true;
+    scheduleCloudFlush(800);
+    setState((prev) => ({ ...prev, showCosmetics: !prev.showCosmetics }));
+  }, [scheduleCloudFlush]);
+
+  const purchaseCosmetic = useCallback(
+    (item: CosmeticItem): boolean => {
+      let success = false;
+      setState((prev) => {
+        if (prev.unlockedCosmetics.includes(item.id)) return prev;
+        if (prev.coins < item.priceCoins) return prev;
+        success = true;
+        accountDirtyRef.current = true;
+        scheduleCloudFlush(600);
+        return {
+          ...prev,
+          coins: prev.coins - item.priceCoins,
+          unlockedCosmetics: [...prev.unlockedCosmetics, item.id],
+          equippedCosmetics: {
+            ...prev.equippedCosmetics,
+            [item.slot]: item.id,
+          },
+        };
+      });
+      return success;
+    },
+    [scheduleCloudFlush]
+  );
+
+  const toggleEquipCosmetic = useCallback(
+    (item: CosmeticItem) => {
+      accountDirtyRef.current = true;
+      scheduleCloudFlush(800);
+      setState((prev) => {
+        if (!prev.unlockedCosmetics.includes(item.id)) return prev;
+        const isEquipped = prev.equippedCosmetics[item.slot] === item.id;
+        const nextEquipped = { ...prev.equippedCosmetics };
+        if (isEquipped) {
+          delete nextEquipped[item.slot];
+        } else {
+          nextEquipped[item.slot] = item.id;
+        }
+        return {
+          ...prev,
+          equippedCosmetics: nextEquipped,
+        };
+      });
+    },
+    [scheduleCloudFlush]
+  );
+
+  const equippedCosmeticItems = useMemo(() => {
+    const ids = Object.values(state.equippedCosmetics).filter((x): x is string => Boolean(x));
+    return ids
+      .map((id) => COSMETICS_CATALOG.find((c) => c.id === id))
+      .filter((c): c is CosmeticItem => Boolean(c));
+  }, [state.equippedCosmetics]);
+
+  const rollMysteryGear = useCallback(async (): Promise<MysteryRollOutcome | null> => {
+    const rollCost = 20;
+    const snap = latestStateRef.current;
+    if (snap.coins < rollCost) return null;
+
+    try {
+      const resp = await fetch('/api/rewards/roll-gear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unlockedIds: snap.unlockedCosmetics }),
+      });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as MysteryRollOutcome;
+      if (!data?.item) return null;
+
+      setState((prev) => {
+        if (prev.coins < rollCost) return prev;
+        const alreadyOwned = prev.unlockedCosmetics.includes(data.item.id);
+        const refund = alreadyOwned ? Math.max(10, data.refundCoins || 10) : 0;
+        const nextUnlocked = alreadyOwned
+          ? prev.unlockedCosmetics
+          : [...prev.unlockedCosmetics, data.item.id];
+        accountDirtyRef.current = true;
+        scheduleCloudFlush(600);
+        return {
+          ...prev,
+          coins: prev.coins - rollCost + refund,
+          unlockedCosmetics: nextUnlocked,
+          equippedCosmetics: alreadyOwned
+            ? prev.equippedCosmetics
+            : {
+                ...prev.equippedCosmetics,
+                [data.item.slot]: data.item.id,
+              },
+        };
+      });
+
+      return data;
+    } catch {
+      return null;
+    }
+  }, [scheduleCloudFlush]);
+
+  return {
+    state,
+    selectedDate,
+    setSelectedDate,
+    targets,
+    streakDays,
+    currentDayLog,
+    dayTotals,
+    dailyShop,
+    activeHolidays,
+    recentUnlockBanner,
+    dismissUnlockBanner: () => setRecentUnlockBanner(null),
+    updateProfile,
+    addFoodEntry,
+    removeFoodEntry,
+    updateFoodServings,
+    addWaterMl,
+    setWaterMl,
+    addSteps,
+    setExactSteps,
+    selectCharacter,
+    toggleShowCosmetics,
+    purchaseCosmetic,
+    toggleEquipCosmetic,
+    rollMysteryGear,
+    equippedCosmeticItems,
+    // Auth & Cloud Sync API
+    authUser,
+    authReady,
+    authError,
+    syncStatus,
+    lastSyncedAt,
+    loginWithGoogle,
+    logout,
+    syncNow: flushCloudSync,
+  };
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>VitaChow — Gamified AI Nutrition &amp; Macro Tracker</title>
+    <meta
+      name="description"
+      content="Sleek gamified AI calorie, macro, and micronutrient tracker with USDA FoodData Central search, barcode scanning, and 35 evolving pixel-art companions."
+    />
+    <meta property="og:title" content="VitaChow — Gamified AI Nutrition &amp; Macro Tracker" />
+    <meta
+      property="og:description"
+      content="Track calories, macros, 18 micronutrients, water, and steps while leveling 35 pixel-art companions to Level 50."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#09090b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="VitaChow" />
+    <link rel="icon" type="image/jpeg" href="/assets/aistudio/IMG_3221_bd302507.jpeg" />
+    <link rel="apple-touch-icon" href="/assets/aistudio/IMG_3221_bd302507.jpeg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener('unhandledrejection', function (event) {
+        var msg = String(event && event.reason && (event.reason.message || event.reason) || '');
+        if (msg.indexOf('WebSocket') !== -1 || msg.indexOf('vite') !== -1) {
+          event.preventDefault();
+        }
+      });
+    </script>
+  </head>
+  <body class="bg-[#09090b] text-zinc-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

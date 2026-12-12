@@ -1,0 +1,6 @@
+{
+  "name": "VitaChow",
+  "description": "Sleek gamified AI calorie, macro, and micronutrient tracker with USDA FoodData Central search, barcode scanning, hydration and step tracking, and 35 evolving pixel-art companions.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

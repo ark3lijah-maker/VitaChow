@@ -1,0 +1,167 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateId(dateId) {
+      return dateId is string && dateId.size() == 10 && dateId.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidProfileMap(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'name', 'age', 'gender', 'heightCm', 'weightKg', 'activityLevel',
+          'weightGoalLbsPerWeek', 'macroRatios', 'waterUnit', 'stepGoal',
+          'birthdayMonth', 'birthdayDay', 'useImperialUnits'
+        ]) &&
+        p.keys().hasOnly([
+          'name', 'age', 'gender', 'heightCm', 'weightKg', 'activityLevel',
+          'weightGoalLbsPerWeek', 'macroRatios', 'waterUnit', 'stepGoal',
+          'birthdayMonth', 'birthdayDay', 'useImperialUnits'
+        ]) &&
+        p.name is string && p.name.size() >= 1 && p.name.size() <= 40 &&
+        p.age is number && p.age >= 13 && p.age <= 100 &&
+        p.gender in ['male', 'female', 'other'] &&
+        p.heightCm is number && p.heightCm >= 100 && p.heightCm <= 250 &&
+        p.weightKg is number && p.weightKg >= 30 && p.weightKg <= 300 &&
+        p.activityLevel in ['sedentary', 'light', 'moderate', 'active', 'very_active'] &&
+        p.weightGoalLbsPerWeek is number && p.weightGoalLbsPerWeek >= -1.5 && p.weightGoalLbsPerWeek <= 1.5 &&
+        p.macroRatios is map &&
+        p.macroRatios.keys().hasAll(['proteinPct', 'carbsPct', 'fatPct']) &&
+        p.macroRatios.keys().hasOnly(['proteinPct', 'carbsPct', 'fatPct']) &&
+        p.waterUnit in ['ml', 'oz'] &&
+        p.stepGoal is number && p.stepGoal >= 500 && p.stepGoal <= 100000 &&
+        p.birthdayMonth is number && p.birthdayMonth >= 1 && p.birthdayMonth <= 12 &&
+        p.birthdayDay is number && p.birthdayDay >= 1 && p.birthdayDay <= 31 &&
+        p.useImperialUnits is bool;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'profile', 'activeCharacterId', 'characterXpMap',
+          'coins', 'unlockedCosmetics', 'equippedCosmetics', 'showCosmetics',
+          'bonusStreakDays', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'profile', 'activeCharacterId', 'characterXpMap',
+          'coins', 'unlockedCosmetics', 'equippedCosmetics', 'showCosmetics',
+          'bonusStreakDays', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        isValidProfileMap(data.profile) &&
+        data.activeCharacterId is string && data.activeCharacterId.size() >= 1 &&
+        data.activeCharacterId.size() <= 64 && data.activeCharacterId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.characterXpMap is map && data.characterXpMap.size() <= 60 &&
+        data.coins is int && data.coins >= 0 && data.coins <= 1000000 &&
+        data.unlockedCosmetics is list && data.unlockedCosmetics.size() <= 100 &&
+        (data.unlockedCosmetics.size() == 0 || data.unlockedCosmetics[0] is string) &&
+        data.equippedCosmetics is map && data.equippedCosmetics.size() <= 4 &&
+        data.showCosmetics is bool &&
+        data.bonusStreakDays is int && data.bonusStreakDays >= 0 && data.bonusStreakDays <= 5000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDayLog(data, userId, dateId) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'entries', 'waterMl', 'steps',
+          'xpEarnedToday', 'mealsRewarded', 'bonusGoalsRewarded',
+          'coinsAwarded', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'date', 'entries', 'waterMl', 'steps',
+          'xpEarnedToday', 'mealsRewarded', 'bonusGoalsRewarded',
+          'coinsAwarded', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.date is string && data.date == dateId &&
+        data.entries is list && data.entries.size() <= 80 &&
+        (data.entries.size() == 0 || data.entries[0] is map) &&
+        data.waterMl is number && data.waterMl >= 0 && data.waterMl <= 25000 &&
+        data.steps is int && data.steps >= 0 && data.steps <= 200000 &&
+        data.xpEarnedToday is int && data.xpEarnedToday >= 0 && data.xpEarnedToday <= 200 &&
+        data.mealsRewarded is list && data.mealsRewarded.size() <= 4 &&
+        (data.mealsRewarded.size() == 0 || data.mealsRewarded[0] is string) &&
+        data.bonusGoalsRewarded is list && data.bonusGoalsRewarded.size() <= 4 &&
+        (data.bonusGoalsRewarded.size() == 0 || data.bonusGoalsRewarded[0] is string) &&
+        data.coinsAwarded is int && data.coinsAwarded >= 0 && data.coinsAwarded <= 20 &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'profile', 'activeCharacterId', 'characterXpMap', 'coins',
+          'unlockedCosmetics', 'equippedCosmetics', 'showCosmetics',
+          'bonusStreakDays', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /dayLogs/{dateId} {
+        allow get: if isValidId(userId) && isValidDateId(dateId) && isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isValidId(userId) && isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidDateId(dateId) &&
+          isOwner(userId) &&
+          isValidDayLog(incoming(), userId, dateId) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidDateId(dateId) &&
+          isOwner(userId) &&
+          isValidDayLog(incoming(), userId, dateId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().date == existing().date &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'entries', 'waterMl', 'steps', 'xpEarnedToday',
+            'mealsRewarded', 'bonusGoalsRewarded', 'coinsAwarded', 'updatedAt'
+          ]) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isValidId(userId) && isValidDateId(dateId) && isOwner(userId);
+      }
+    }
+  }
+}
