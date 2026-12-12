@@ -40,11 +40,11 @@ export function AccountModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-[#121318] border border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl"
+        className="w-full max-w-md bg-[#121318] border border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl my-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
