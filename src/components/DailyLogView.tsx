@@ -550,7 +550,7 @@ export function DailyLogView({
                               )}
                               {(entry.micros?.vitaminC || entry.micros?.iron || entry.micros?.calcium) ? (
                                 <span className="text-zinc-500 text-[11px]" title="Contains key vitamins/minerals">
-                                  · {Math.round(entry.micros.vitaminC || 0)}mg VitC, {Math.round(entry.micros.iron || 0)}mg Fe
+                                  · {Math.round((entry.micros.vitaminC || 0) * mult * 10) / 10}mg VitC, {Math.round((entry.micros.iron || 0) * mult * 10) / 10}mg Fe
                                 </span>
                               ) : null}
                             </div>

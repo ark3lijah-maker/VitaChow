@@ -3,8 +3,8 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { ALL_CHARACTERS } from './src/data/charactersSpec';
-import { COSMETICS_CATALOG } from './src/data/cosmeticsCatalog';
+import { ALL_CHARACTERS } from './src/data/charactersSpec.ts';
+import { COSMETICS_CATALOG } from './src/data/cosmeticsCatalog.ts';
 import {
   evaluateRewards,
   getDailyShopRotation,
@@ -13,12 +13,12 @@ import {
   MYTHIC_ODDS_DENOMINATOR,
   rollMysteryGear,
   STREAK_MILESTONES,
-} from './server/rewardsService';
+} from './server/rewardsService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
 const MAX_BASE64_LENGTH = 10 * 1024 * 1024; // ~7.5MB binary
 

@@ -12,6 +12,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import type {
   CosmeticItem,
@@ -34,6 +35,7 @@ import {
   buildDayLogPayload,
   buildUserAccountPayload,
   db,
+  formatFirestoreErrorMessage,
   handleFirestoreError,
   OperationType,
   sanitizeProfileForFirestore,
@@ -180,6 +182,7 @@ export interface MysteryRollOutcome {
 export function useVitaChowState() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
@@ -204,10 +207,14 @@ export function useVitaChowState() {
   const flushTimerRef = useRef<number | null>(null);
   const flushingRef = useRef(false);
 
-  // Persist locally immediately (0ms lag)
+  const hydratedUidRef = useRef<string | null>(null);
+
+  // Persist locally immediately (0ms lag), guarded against writing guest state into a newly signed-in uid key
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (uid && hydratedUidRef.current !== uid) return;
     try {
-      const key = getStorageKey(authUser?.uid ?? null);
+      const key = getStorageKey(uid);
       localStorage.setItem(key, JSON.stringify(state));
     } catch {
       // ignore storage quota errors
@@ -347,7 +354,7 @@ export function useVitaChowState() {
     };
   }, [flushCloudSync]);
 
-  // Firebase Auth listener + Initial Cloud Hydration
+  // Firebase Auth listener + Instant Cache & Parallel Cloud Hydration
   useEffect(() => {
     let active = true;
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
@@ -367,44 +374,46 @@ export function useVitaChowState() {
       knownCloudDatesRef.current.clear();
 
       if (!user) {
+        hydratedUidRef.current = null;
         accountExistsInCloudRef.current = false;
         setSyncStatus('local');
         setState(loadStateFromStorage(null));
         return;
       }
 
-      setSyncStatus('syncing');
       const uid = user.uid;
+
+      // Instant 0ms local cache hydration for returning users so UI updates immediately on sign-in
+      const hasCachedAccount = Boolean(localStorage.getItem(getStorageKey(uid)));
+      if (hasCachedAccount) {
+        setState(loadStateFromStorage(uid));
+      }
+      hydratedUidRef.current = uid;
+      setSyncStatus('syncing');
 
       try {
         const userRef = doc(db, 'users', uid);
-        let userSnap;
-        try {
-          userSnap = await getDoc(userRef);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
-        }
+        const logsQuery = query(
+          collection(db, 'users', uid, 'dayLogs'),
+          where('ownerId', '==', uid),
+          limit(45)
+        );
+
+        // Run user account + recent logs queries in parallel to cut login latency in half
+        const [userSnap, logsSnap] = await Promise.all([
+          getDoc(userRef).catch((err) => {
+            handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+          }),
+          getDocs(logsQuery).catch((err) => {
+            handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayLogs`);
+          }),
+        ]);
 
         if (!active) return;
 
         if (userSnap && userSnap.exists()) {
           accountExistsInCloudRef.current = true;
           const data = userSnap.data();
-
-          // Fetch recent 45 dayLogs cleanly (bounded query + ownerId filter matching security rules)
-          const logsQuery = query(
-            collection(db, 'users', uid, 'dayLogs'),
-            where('ownerId', '==', uid),
-            limit(45)
-          );
-          let logsSnap;
-          try {
-            logsSnap = await getDocs(logsQuery);
-          } catch (err) {
-            handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayLogs`);
-          }
-
-          if (!active) return;
 
           const cloudLogs: Record<string, DayLog> = {};
           logsSnap?.forEach((d) => {
@@ -450,7 +459,7 @@ export function useVitaChowState() {
           setSyncStatus('synced');
           setLastSyncedAt(Date.now());
         } else {
-          // Brand-new cloud account: preserve guest local state & seed cloud cleanly
+          // Brand-new cloud account: preserve guest local state & seed cloud in a single batch
           const guestState = loadStateFromStorage(null);
           const nextProfile = {
             ...guestState.profile,
@@ -464,6 +473,9 @@ export function useVitaChowState() {
             profile: nextProfile,
           };
 
+          // Update UI immediately so first sign-in feels instant
+          setState(initialCloudState);
+
           try {
             await setDoc(userRef, buildUserAccountPayload(uid, initialCloudState, true));
             accountExistsInCloudRef.current = true;
@@ -471,22 +483,25 @@ export function useVitaChowState() {
             handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
           }
 
-          // Upload guest dayLogs (up to 30 most recent days)
+          // Batch upload guest dayLogs (up to 30 most recent days) in 1 network round-trip
           const guestDates = Object.keys(initialCloudState.logsByDate).sort().slice(-30);
-          for (const dateId of guestDates) {
-            const log = initialCloudState.logsByDate[dateId];
-            if (!log) continue;
-            const dayRef = doc(db, 'users', uid, 'dayLogs', dateId);
-            try {
-              await setDoc(dayRef, buildDayLogPayload(uid, log));
+          if (guestDates.length > 0) {
+            const batch = writeBatch(db);
+            for (const dateId of guestDates) {
+              const log = initialCloudState.logsByDate[dateId];
+              if (!log) continue;
+              const dayRef = doc(db, 'users', uid, 'dayLogs', dateId);
+              batch.set(dayRef, buildDayLogPayload(uid, log));
               knownCloudDatesRef.current.add(dateId);
+            }
+            try {
+              await batch.commit();
             } catch (err) {
-              handleFirestoreError(err, OperationType.CREATE, `users/${uid}/dayLogs/${dateId}`);
+              handleFirestoreError(err, OperationType.WRITE, `users/${uid}/dayLogs`);
             }
           }
 
           if (!active) return;
-          setState(initialCloudState);
           cloudHydratedRef.current = true;
           setSyncStatus('synced');
           setLastSyncedAt(Date.now());
@@ -494,7 +509,7 @@ export function useVitaChowState() {
       } catch (err) {
         if (!active) return;
         setSyncStatus('error');
-        setAuthError(err instanceof Error ? err.message : 'Cloud sync initialization failed.');
+        setAuthError(formatFirestoreErrorMessage(err));
       }
     });
 
@@ -541,7 +556,13 @@ export function useVitaChowState() {
         setLastSyncedAt(Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+        if (authUserRef.current?.uid !== uid) return;
+        setSyncStatus('error');
+        try {
+          handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+        } catch (err) {
+          setAuthError(formatFirestoreErrorMessage(err));
+        }
       }
     );
 
@@ -574,7 +595,13 @@ export function useVitaChowState() {
         }));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `users/${uid}/dayLogs/${selectedDate}`);
+        if (authUserRef.current?.uid !== uid) return;
+        setSyncStatus('error');
+        try {
+          handleFirestoreError(error, OperationType.GET, `users/${uid}/dayLogs/${selectedDate}`);
+        } catch (err) {
+          setAuthError(formatFirestoreErrorMessage(err));
+        }
       }
     );
 
@@ -584,18 +611,28 @@ export function useVitaChowState() {
     };
   }, [authReady, uid, selectedDate]);
 
-  const loginWithGoogle = useCallback(async () => {
+  const loginWithGoogle = useCallback(async (): Promise<boolean> => {
+    if (loggingIn) return false;
     setAuthError(null);
+    setLoggingIn(true);
     try {
       await signInWithGoogle();
+      return true;
     } catch (err) {
       const code = (err as { code?: string })?.code;
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        return;
+        return false;
+      }
+      if (code === 'auth/popup-blocked') {
+        setAuthError('Popup was blocked by your browser. Please allow popups for VitaChow and try again.');
+        return false;
       }
       setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      return false;
+    } finally {
+      setLoggingIn(false);
     }
-  }, []);
+  }, [loggingIn]);
 
   const logout = useCallback(async () => {
     setAuthError(null);
@@ -745,9 +782,15 @@ export function useVitaChowState() {
     [targets.waterGoalMl, scheduleCloudFlush]
   );
 
-  // Check active holidays on mount / birthday edit
+  const holidayCheckKeyRef = useRef<string>('');
+
+  // Check active holidays on mount / birthday edit (guarded so it never loops on state updates)
   useEffect(() => {
     const todayStr = getTodayDateStr();
+    const checkKey = `${todayStr}:${state.profile.birthdayMonth}:${state.profile.birthdayDay}:${streakDays}:${authUser?.uid ?? 'guest'}`;
+    if (holidayCheckKeyRef.current === checkKey) return;
+    holidayCheckKeyRef.current = checkKey;
+
     fetch('/api/rewards/evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -757,7 +800,7 @@ export function useVitaChowState() {
         completionRatio: 0,
         birthdayMonth: state.profile.birthdayMonth,
         birthdayDay: state.profile.birthdayDay,
-        unlockedIds: state.unlockedCosmetics,
+        unlockedIds: latestStateRef.current.unlockedCosmetics,
       }),
     })
       .then((r) => (r.ok ? r.json() : null))
@@ -768,10 +811,9 @@ export function useVitaChowState() {
           setState((prev) => {
             const added = (data.newlyUnlocked as CosmeticItem[]).map((c) => c.id);
             const merged = Array.from(new Set([...prev.unlockedCosmetics, ...added]));
-            if (merged.length !== prev.unlockedCosmetics.length) {
-              accountDirtyRef.current = true;
-              scheduleCloudFlush(1000);
-            }
+            if (merged.length === prev.unlockedCosmetics.length) return prev;
+            accountDirtyRef.current = true;
+            scheduleCloudFlush(1000);
             return { ...prev, unlockedCosmetics: merged };
           });
         }
@@ -781,92 +823,92 @@ export function useVitaChowState() {
     state.profile.birthdayMonth,
     state.profile.birthdayDay,
     streakDays,
-    state.unlockedCosmetics,
+    authUser?.uid,
     scheduleCloudFlush,
   ]);
 
   const awardXpAndSync = useCallback(
     (updatedLog: DayLog) => {
-      setState((prev) => {
-        const charId = prev.activeCharacterId;
-        const currentXp = prev.characterXpMap[charId] || 0;
-        let xpGain = 0;
+      const prev = latestStateRef.current;
+      const charId = prev.activeCharacterId;
+      const currentXp = prev.characterXpMap[charId] || 0;
+      let xpGain = 0;
 
-        const mealsRewarded = [...updatedLog.mealsRewarded];
-        const bonusGoalsRewarded = [...updatedLog.bonusGoalsRewarded];
+      const mealsRewarded = [...updatedLog.mealsRewarded];
+      const bonusGoalsRewarded = [...updatedLog.bonusGoalsRewarded];
 
-        const mealTypesPresent = new Set(updatedLog.entries.map((e) => e.meal));
-        (['breakfast', 'lunch', 'dinner', 'snacks'] as MealType[]).forEach((m) => {
-          if (mealTypesPresent.has(m) && !mealsRewarded.includes(m)) {
-            mealsRewarded.push(m);
-            xpGain += 25;
-          }
-        });
-
-        if (
-          updatedLog.waterMl >= targets.waterGoalMl &&
-          !bonusGoalsRewarded.includes('water')
-        ) {
-          bonusGoalsRewarded.push('water');
+      const mealTypesPresent = new Set(updatedLog.entries.map((e) => e.meal));
+      (['breakfast', 'lunch', 'dinner', 'snacks'] as MealType[]).forEach((m) => {
+        if (mealTypesPresent.has(m) && !mealsRewarded.includes(m)) {
+          mealsRewarded.push(m);
           xpGain += 25;
         }
-
-        if (
-          updatedLog.steps >= (prev.profile.stepGoal || 8000) &&
-          !bonusGoalsRewarded.includes('steps')
-        ) {
-          bonusGoalsRewarded.push('steps');
-          xpGain += 35;
-        }
-
-        const dayCals = updatedLog.entries.reduce(
-          (sum, e) => sum + e.calories * (e.servings || 1),
-          0
-        );
-        if (
-          dayCals >= targets.targetCalories * 0.85 &&
-          dayCals <= targets.targetCalories * 1.15 &&
-          !bonusGoalsRewarded.includes('calories')
-        ) {
-          bonusGoalsRewarded.push('calories');
-          xpGain += 40;
-        }
-
-        const remainingDailyCap = Math.max(0, 200 - updatedLog.xpEarnedToday);
-        const appliedXp = Math.min(xpGain, remainingDailyCap);
-
-        const nextLog: DayLog = {
-          ...updatedLog,
-          mealsRewarded,
-          bonusGoalsRewarded,
-          xpEarnedToday: updatedLog.xpEarnedToday + appliedXp,
-        };
-
-        const nextLogsByDate = {
-          ...prev.logsByDate,
-          [updatedLog.date]: nextLog,
-        };
-        const nextStreak = computeStreakDays(nextLogsByDate, prev.bonusStreakDays);
-
-        if (appliedXp > 0) accountDirtyRef.current = true;
-        dirtyDatesRef.current.add(updatedLog.date);
-        scheduleCloudFlush(850);
-
-        if (updatedLog.date === getTodayDateStr()) {
-          setTimeout(() => {
-            syncRewardsWithBackend(nextLog, nextStreak, prev.profile, prev.unlockedCosmetics);
-          }, 0);
-        }
-
-        return {
-          ...prev,
-          logsByDate: nextLogsByDate,
-          characterXpMap: {
-            ...prev.characterXpMap,
-            [charId]: Math.min(MAX_CHARACTER_XP, currentXp + appliedXp),
-          },
-        };
       });
+
+      if (
+        updatedLog.waterMl >= targets.waterGoalMl &&
+        !bonusGoalsRewarded.includes('water')
+      ) {
+        bonusGoalsRewarded.push('water');
+        xpGain += 25;
+      }
+
+      if (
+        updatedLog.steps >= (prev.profile.stepGoal || 8000) &&
+        !bonusGoalsRewarded.includes('steps')
+      ) {
+        bonusGoalsRewarded.push('steps');
+        xpGain += 35;
+      }
+
+      const dayCals = updatedLog.entries.reduce(
+        (sum, e) => sum + e.calories * (e.servings || 1),
+        0
+      );
+      if (
+        dayCals >= targets.targetCalories * 0.85 &&
+        dayCals <= targets.targetCalories * 1.15 &&
+        !bonusGoalsRewarded.includes('calories')
+      ) {
+        bonusGoalsRewarded.push('calories');
+        xpGain += 40;
+      }
+
+      const remainingDailyCap = Math.max(0, 200 - updatedLog.xpEarnedToday);
+      const appliedXp = Math.min(xpGain, remainingDailyCap);
+
+      const nextLog: DayLog = {
+        ...updatedLog,
+        mealsRewarded,
+        bonusGoalsRewarded,
+        xpEarnedToday: updatedLog.xpEarnedToday + appliedXp,
+      };
+
+      const nextLogsByDate = {
+        ...prev.logsByDate,
+        [updatedLog.date]: nextLog,
+      };
+      const nextStreak = computeStreakDays(nextLogsByDate, prev.bonusStreakDays);
+
+      setState((curr) => ({
+        ...curr,
+        logsByDate: {
+          ...curr.logsByDate,
+          [updatedLog.date]: nextLog,
+        },
+        characterXpMap: {
+          ...curr.characterXpMap,
+          [charId]: Math.min(MAX_CHARACTER_XP, currentXp + appliedXp),
+        },
+      }));
+
+      if (appliedXp > 0) accountDirtyRef.current = true;
+      dirtyDatesRef.current.add(updatedLog.date);
+      scheduleCloudFlush(850);
+
+      if (updatedLog.date === getTodayDateStr()) {
+        syncRewardsWithBackend(nextLog, nextStreak, prev.profile, prev.unlockedCosmetics);
+      }
     },
     [targets.waterGoalMl, targets.targetCalories, syncRewardsWithBackend, scheduleCloudFlush]
   );
@@ -1159,6 +1201,7 @@ export function useVitaChowState() {
     // Auth & Cloud Sync API
     authUser,
     authReady,
+    loggingIn,
     authError,
     syncStatus,
     lastSyncedAt,

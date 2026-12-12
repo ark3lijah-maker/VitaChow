@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CharacterAvatarSpec, CosmeticItem } from '../types/nutrition';
 import {
+  getCachedSheetCharacterCanvases,
   getSheetCharacterCanvases,
   renderCharacterComposite,
 } from '../utils/spriteRenderer';
@@ -23,9 +24,12 @@ export function CharacterAvatarCanvas({
   className = '',
 }: CharacterAvatarCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [sheetCanvases, setSheetCanvases] = useState<HTMLCanvasElement[]>([]);
+  const [sheetCanvases, setSheetCanvases] = useState<HTMLCanvasElement[]>(
+    () => getCachedSheetCharacterCanvases() ?? []
+  );
 
   useEffect(() => {
+    if (sheetCanvases.length > 0) return;
     let mounted = true;
     getSheetCharacterCanvases().then((list) => {
       if (mounted) setSheetCanvases(list);
@@ -33,7 +37,7 @@ export function CharacterAvatarCanvas({
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [sheetCanvases.length]);
 
   const canvasW = size;
   const canvasH = Math.round(size * 1.14);

@@ -91,11 +91,11 @@ export function StatsView({
     const otherSum = prev[otherKeys[0]] + prev[otherKeys[1]];
 
     let nextA = Math.round(remaining / 2);
-    let nextB = remaining - nextA;
     if (otherSum > 0) {
-      nextA = Math.max(5, Math.round((prev[otherKeys[0]] / otherSum) * remaining));
-      nextB = Math.max(5, remaining - nextA);
+      nextA = Math.round((prev[otherKeys[0]] / otherSum) * remaining);
     }
+    nextA = Math.min(remaining - 5, Math.max(5, nextA));
+    const nextB = remaining - nextA;
 
     onUpdateProfile({
       macroRatios: {
@@ -283,8 +283,8 @@ export function StatsView({
                       weightKg: profile.useImperialUnits ? lbsToKg(val) : val,
                     })
                   }
-                  min={30}
-                  max={650}
+                  min={profile.useImperialUnits ? 66 : 30}
+                  max={profile.useImperialUnits ? 660 : 300}
                   className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm font-mono-num text-zinc-100 focus:outline-none focus:border-emerald-500"
                 />
               </div>

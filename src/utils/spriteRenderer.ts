@@ -10,7 +10,12 @@ import {
 
 let logoPromise: Promise<string> | null = null;
 let sheetSpritesPromise: Promise<HTMLCanvasElement[]> | null = null;
+let cachedSheetSprites: HTMLCanvasElement[] | null = null;
 const cosmeticThumbCache = new Map<string, string>();
+
+export function getCachedSheetCharacterCanvases(): HTMLCanvasElement[] | null {
+  return cachedSheetSprites;
+}
 
 export function getCleanLogoDataUrl(): Promise<string> {
   if (logoPromise) return logoPromise;
@@ -490,6 +495,7 @@ export function getSheetCharacterCanvases(): Promise<HTMLCanvasElement[]> {
         results.push(cropped);
       }
 
+      cachedSheetSprites = results;
       resolve(results);
     };
     img.onerror = () => resolve([]);

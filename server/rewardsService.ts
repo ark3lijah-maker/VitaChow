@@ -1,5 +1,5 @@
-import { COSMETICS_CATALOG } from '../src/data/cosmeticsCatalog';
-import type { CosmeticItem, HolidayEvent } from '../src/types/nutrition';
+import { COSMETICS_CATALOG } from '../src/data/cosmeticsCatalog.ts';
+import type { CosmeticItem, HolidayEvent } from '../src/types/nutrition.ts';
 
 export interface StreakMilestoneInfo {
   months: number;

@@ -7,10 +7,11 @@ interface AccountModalProps {
   onClose: () => void;
   authUser: User | null;
   authReady: boolean;
+  loggingIn: boolean;
   authError: string | null;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
-  onLoginGoogle: () => Promise<void>;
+  onLoginGoogle: () => Promise<boolean>;
   onLogout: () => Promise<void>;
   onSyncNow: () => Promise<void>;
 }
@@ -20,6 +21,7 @@ export function AccountModal({
   onClose,
   authUser,
   authReady,
+  loggingIn,
   authError,
   syncStatus,
   lastSyncedAt,
@@ -38,6 +40,13 @@ export function AccountModal({
       ? 'Sync paused — saved locally'
       : 'Local mode';
 
+  const handleGoogleLogin = async () => {
+    const ok = await onLoginGoogle();
+    if (ok) {
+      onClose();
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
@@ -54,7 +63,7 @@ export function AccountModal({
             ) : (
               <Cloud className="w-4 h-4 text-emerald-400" />
             )}
-            <h2 className="text-base font-semibold text-zinc-100">Account &amp; Cloud Sync</h2>
+            <h2 className="text-base font-semibold text-zinc-100">VitaChow Account &amp; Cloud Sync</h2>
           </div>
           <button
             type="button"
@@ -69,14 +78,15 @@ export function AccountModal({
         {!authReady ? (
           <div className="py-6 flex items-center justify-center gap-2 text-xs text-zinc-400">
             <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-            Checking session...
+            Checking VitaChow session...
           </div>
         ) : !authUser ? (
           <div className="space-y-4">
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Sign in with Google to back up and sync your meals, nutrition targets, water, steps,
-              35 character XP bars, coins, and cosmetics across devices. Your locally logged data
-              is preserved automatically on first sign-in.
+              Sign in to <span className="text-zinc-200 font-medium">VitaChow</span> with Google to
+              back up and sync your meals, nutrition targets, water, steps, 42 character XP bars,
+              coins, and cosmetics across devices. Your locally logged data is preserved
+              automatically on first sign-in.
             </p>
 
             {authError && (
@@ -87,10 +97,12 @@ export function AccountModal({
 
             <button
               type="button"
-              onClick={onLoginGoogle}
-              className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-white text-zinc-950 text-sm font-semibold transition-colors flex items-center justify-center gap-2"
+              onClick={handleGoogleLogin}
+              disabled={loggingIn}
+              className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-white disabled:opacity-70 disabled:cursor-wait text-zinc-950 text-sm font-semibold transition-colors flex items-center justify-center gap-2"
             >
-              <span>Continue with Google</span>
+              {loggingIn && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{loggingIn ? 'Signing in to VitaChow...' : 'Continue with Google'}</span>
             </button>
           </div>
         ) : (

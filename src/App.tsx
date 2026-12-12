@@ -62,6 +62,7 @@ export default function App() {
     equippedCosmeticItems,
     authUser,
     authReady,
+    loggingIn,
     authError,
     syncStatus,
     lastSyncedAt,
@@ -85,13 +86,18 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-zinc-100 flex flex-col relative overflow-hidden">
+    <div className="min-h-dvh bg-[#09090b] text-zinc-100 flex flex-col relative">
       {/* Subtle ambient colorful background glow gradients */}
-      <div className="absolute top-0 left-1/4 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute top-0 right-1/4 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="fixed inset-0 overflow-hidden pointer-events-none z-0">
+        <div className="absolute top-0 left-1/4 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl" />
+        <div className="absolute top-0 right-1/4 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl" />
+      </div>
+
+      {/* Top scroll clearance so header & Sign In sit comfortably below mobile browser chrome/notches */}
+      <div className="h-10 sm:h-3 shrink-0" aria-hidden="true" />
 
       {/* Top Bar Contract: Brand — Nav Links — Primary Action */}
-      <header className="sticky top-0 z-30 bg-[#09090b]/85 backdrop-blur-xl border-b border-zinc-800/80 shadow-sm">
+      <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] bg-[#09090b]/85 backdrop-blur-xl border-b border-zinc-800/80 shadow-sm">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
           {/* Zone 1: Brand Logo + Wordmark */}
           <button
@@ -172,7 +178,23 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-24 md:pb-8 space-y-4">
+      <main className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-24 md:pb-8 space-y-4">
+        {/* Compact In-Page Sign-In Strip when signed out */}
+        {authReady && !authUser && (
+          <div className="bg-[#121318] border border-zinc-800/80 rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0 text-xs text-zinc-400">
+              <Cloud className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">Sign in with Google to back up and sync across devices</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAccountOpen(true)}
+              className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              Sign In
+            </button>
+          </div>
+        )}
         {/* New Cosmetic Unlock Notification */}
         {recentUnlockBanner && (
           <div className="bg-[#121318] border border-emerald-500/40 rounded-2xl p-3 flex items-center justify-between gap-3">
@@ -267,7 +289,7 @@ export default function App() {
 
       {/* Mobile Bottom Tab Bar */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#09090b]/95 backdrop-blur-md border-t border-zinc-800/80 grid grid-cols-4 h-16"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#09090b]/95 backdrop-blur-md border-t border-zinc-800/80 grid grid-cols-4 min-h-16 pb-[env(safe-area-inset-bottom)]"
         aria-label="Mobile Navigation"
       >
         {NAV_ITEMS.map((item) => {
@@ -296,6 +318,7 @@ export default function App() {
         onClose={() => setAccountOpen(false)}
         authUser={authUser}
         authReady={authReady}
+        loggingIn={loggingIn}
         authError={authError}
         syncStatus={syncStatus}
         lastSyncedAt={lastSyncedAt}
