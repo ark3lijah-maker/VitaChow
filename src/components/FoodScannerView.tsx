@@ -35,6 +35,75 @@ function round2(x: number): number {
   return Math.round(x * 100) / 100;
 }
 
+function extractDataUrlParts(dataUrl: string, fallbackMime = 'image/jpeg') {
+  const commaIdx = dataUrl.indexOf(',');
+  const header = commaIdx >= 0 ? dataUrl.slice(0, commaIdx) : '';
+  const mimeMatch = header.match(/^data:([^;]+);base64/i);
+  return {
+    dataUrl,
+    mimeType: mimeMatch?.[1] || fallbackMime,
+    base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl,
+  };
+}
+
+function compressImageToJpeg(
+  dataUrl: string,
+  maxDimension = 1280,
+  quality = 0.82,
+  fallbackMime = 'image/jpeg'
+): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) {
+          resolve(extractDataUrlParts(dataUrl, fallbackMime));
+          return;
+        }
+        const scale = Math.min(1, maxDimension / Math.max(srcW, srcH));
+        const targetW = Math.max(1, Math.round(srcW * scale));
+        const targetH = Math.max(1, Math.round(srcH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(extractDataUrlParts(dataUrl, fallbackMime));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const compressedUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve(extractDataUrlParts(compressedUrl, 'image/jpeg'));
+      } catch {
+        resolve(extractDataUrlParts(dataUrl, fallbackMime));
+      }
+    };
+    img.onerror = () => {
+      resolve(extractDataUrlParts(dataUrl, fallbackMime));
+    };
+    img.src = dataUrl;
+  });
+}
+
+async function safeParseJsonResponse(resp: Response): Promise<Record<string, unknown>> {
+  const text = await resp.text();
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    if (resp.status === 413) {
+      return { error: 'Photo is too large to upload. Try a closer or lower-resolution photo.' };
+    }
+    const cleanText = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return {
+      error: cleanText.slice(0, 180) || `Server error (${resp.status})`,
+    };
+  }
+}
+
 interface ScannerIngredient {
   id: string;
   name: string;
@@ -231,15 +300,17 @@ export function FoodScannerView({
 
   const handleImageUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     stopMealCamera();
-    setImageMime(file.type || 'image/jpeg');
+    setAiError(null);
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      setImagePreview(dataUrl);
-      const commaIdx = dataUrl.indexOf(',');
-      setImageBase64(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    reader.onload = async () => {
+      const rawUrl = String(reader.result || '');
+      const compressed = await compressImageToJpeg(rawUrl, 1280, 0.82, file.type || 'image/jpeg');
+      setImagePreview(compressed.dataUrl);
+      setImageMime(compressed.mimeType);
+      setImageBase64(compressed.base64);
     };
     reader.readAsDataURL(file);
   };
@@ -267,13 +338,16 @@ export function FoodScannerView({
   const captureMealPhoto = () => {
     if (!mealVideoRef.current) return;
     const video = mealVideoRef.current;
+    const srcW = video.videoWidth || 800;
+    const srcH = video.videoHeight || 600;
+    const scale = Math.min(1, 1280 / Math.max(srcW, srcH));
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 800;
-    canvas.height = video.videoHeight || 600;
+    canvas.width = Math.max(1, Math.round(srcW * scale));
+    canvas.height = Math.max(1, Math.round(srcH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
     setImagePreview(dataUrl);
     setImageMime('image/jpeg');
     setImageBase64(dataUrl.split(',')[1] || '');
@@ -299,9 +373,9 @@ export function FoodScannerView({
           },
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setAiError(data.error || 'Failed to analyze meal.');
+      const data = await safeParseJsonResponse(resp);
+      if (!resp.ok || !data.item) {
+        setAiError(typeof data.error === 'string' && data.error ? data.error : 'Failed to analyze meal.');
         return;
       }
       const item = data.item as ScannerFoodResult;
@@ -314,7 +388,7 @@ export function FoodScannerView({
       setAiIngredients(ingList);
       setAiServings(1);
     } catch {
-      setAiError('Network error while analyzing meal.');
+      setAiError('Network error while analyzing meal. Please check your connection and try again.');
     } finally {
       setAiLoading(false);
     }
@@ -385,13 +459,13 @@ export function FoodScannerView({
     setUsdaLoading(true);
     try {
       const resp = await fetch(`/api/usda/search?q=${encodeURIComponent(q)}`);
-      const data = await resp.json();
+      const data = await safeParseJsonResponse(resp);
       if (!resp.ok) {
-        setUsdaError(data.error || 'USDA search failed.');
+        setUsdaError(typeof data.error === 'string' && data.error ? data.error : 'USDA search failed.');
         setUsdaResults([]);
         return;
       }
-      const items = (data.items || []) as ScannerFoodResult[];
+      const items = (Array.isArray(data.items) ? data.items : []) as ScannerFoodResult[];
       setUsdaResults(items);
       const initialWeights: Record<string, number> = {};
       for (const item of items) {
@@ -416,9 +490,9 @@ export function FoodScannerView({
     setBarcodeLoading(true);
     try {
       const resp = await fetch(`/api/usda/barcode?upc=${encodeURIComponent(clean)}`);
-      const data = await resp.json();
-      if (!resp.ok) {
-        setBarcodeError(data.error || 'Barcode not found.');
+      const data = await safeParseJsonResponse(resp);
+      if (!resp.ok || !data.item) {
+        setBarcodeError(typeof data.error === 'string' && data.error ? data.error : 'Barcode not found.');
         setBarcodeResult(null);
         return;
       }
@@ -482,13 +556,16 @@ export function FoodScannerView({
   const snapBarcodeWithAi = async () => {
     if (!videoRef.current) return;
     const video = videoRef.current;
+    const srcW = video.videoWidth || 640;
+    const srcH = video.videoHeight || 480;
+    const scale = Math.min(1, 960 / Math.max(srcW, srcH));
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    canvas.width = Math.max(1, Math.round(srcW * scale));
+    canvas.height = Math.max(1, Math.round(srcH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
     const base64 = dataUrl.split(',')[1];
     setBarcodeLoading(true);
     setBarcodeError(null);
@@ -498,14 +575,19 @@ export function FoodScannerView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ imageBase64: base64, mimeType: 'image/jpeg' }),
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.barcode) {
-        setBarcodeError(data.error || 'Could not detect barcode digits. Try closer focus or manual entry.');
+      const data = await safeParseJsonResponse(resp);
+      const barcode = typeof data.barcode === 'string' ? data.barcode : '';
+      if (!resp.ok || !barcode) {
+        setBarcodeError(
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Could not detect barcode digits. Try closer focus or manual entry.'
+        );
         setBarcodeLoading(false);
         return;
       }
       stopCamera();
-      await lookupBarcode(data.barcode);
+      await lookupBarcode(barcode);
     } catch {
       setBarcodeError('Failed to read barcode frame.');
       setBarcodeLoading(false);
