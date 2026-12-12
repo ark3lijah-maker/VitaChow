@@ -94,31 +94,20 @@ export function AccountModal({
               automatically on first sign-in.
             </p>
 
-            {typeof window !== 'undefined' &&
-              !window.location.hostname.endsWith('.run.app') &&
-              window.location.hostname !== 'localhost' &&
-              !isSameOriginAuthDomain() && (
-                <div className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 leading-relaxed space-y-1">
-                  {isIOSDevice() && isStandalonePWA() ? (
-                    <p>
-                      iPhone Home Screen apps block cross-site Google popups. Open{' '}
-                      <span className="font-mono text-amber-100">{window.location.hostname}</span>{' '}
-                      in Safari after authorizing the domain in Firebase, or set{' '}
-                      <span className="font-mono text-amber-100">
-                        VITE_FIREBASE_AUTH_DOMAIN={window.location.host}
-                      </span>{' '}
-                      on Vercel.
-                    </p>
-                  ) : (
-                    <p>
-                      External host detected: make sure{' '}
-                      <span className="font-mono text-amber-100">{window.location.hostname}</span>{' '}
-                      is added under Firebase Console → Authentication → Settings → Authorized
-                      domains.
-                    </p>
-                  )}
-                </div>
-              )}
+            {isIOSDevice() && isStandalonePWA() && !isSameOriginAuthDomain() && !authError && (
+              <div className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 leading-relaxed">
+                iPhone Home Screen apps block cross-site Google popups. Open{' '}
+                <span className="font-mono text-amber-100">
+                  {typeof window !== 'undefined' ? window.location.hostname : 'this site'}
+                </span>{' '}
+                in Safari after authorizing the domain in Firebase, or set{' '}
+                <span className="font-mono text-amber-100">
+                  VITE_FIREBASE_AUTH_DOMAIN=
+                  {typeof window !== 'undefined' ? window.location.host : 'your-app.vercel.app'}
+                </span>{' '}
+                on Vercel.
+              </div>
+            )}
 
             {authError && (
               <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-3">
