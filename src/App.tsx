@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MealType } from './types/nutrition';
-import { getCharacterById } from './data/charactersSpec';
+import { getCharacterById, getCharacterLevelProgress } from './data/charactersSpec';
 import { getCleanLogoDataUrl } from './utils/spriteRenderer';
 import { useVitaChowState } from './hooks/useVitaChowState';
 import { DailyLogView } from './components/DailyLogView';
@@ -71,6 +71,8 @@ export default function App() {
     loginWithGoogle,
     logout,
     syncNow,
+    exportBackup,
+    importBackup,
   } = useVitaChowState();
 
   useEffect(() => {
@@ -81,6 +83,12 @@ export default function App() {
 
   const activeCharacter = getCharacterById(state.activeCharacterId);
   const activeCharacterXp = state.characterXpMap[activeCharacter.id] || 0;
+  const activeLevelInfo = getCharacterLevelProgress(activeCharacterXp);
+  const totalCharacterXp = Object.values(state.characterXpMap).reduce(
+    (sum, xp) => sum + (Number(xp) || 0),
+    0
+  );
+  const backedUpDaysCount = Object.keys(state.logsByDate).length;
 
   const openScannerForMeal = (meal: MealType) => {
     setScannerMeal(meal);
@@ -326,9 +334,17 @@ export default function App() {
         authError={authError}
         syncStatus={syncStatus}
         lastSyncedAt={lastSyncedAt}
+        activeCharacterName={activeCharacter.name}
+        activeCharacterLevel={activeLevelInfo.level}
+        totalCharacterXp={totalCharacterXp}
+        coins={state.coins}
+        streakDays={streakDays}
+        backedUpDaysCount={backedUpDaysCount}
         onLoginGoogle={loginWithGoogle}
         onLogout={logout}
         onSyncNow={syncNow}
+        onExportBackup={exportBackup}
+        onImportBackup={importBackup}
       />
     </div>
   );

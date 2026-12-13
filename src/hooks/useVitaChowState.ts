@@ -10,9 +10,14 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import type {
   CosmeticItem,
@@ -255,6 +260,49 @@ export function useVitaChowState() {
     }
   }, [state, authUser?.uid]);
 
+  const fetchAllCloudDayLogs = useCallback(async (uid: string): Promise<Record<string, DayLog>> => {
+    const cloudLogs: Record<string, DayLog> = {};
+    const colRef = collection(db, 'users', uid, 'dayLogs');
+    let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+    const pageSize = 150;
+
+    for (let page = 0; page < 5; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(colRef, where('ownerId', '==', uid), startAfter(cursor), limit(pageSize))
+        : query(colRef, where('ownerId', '==', uid), limit(pageSize));
+
+      const snap: QuerySnapshot<DocumentData> | null = await getDocs(q).catch((err) => {
+        handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayLogs`);
+        return null;
+      });
+      if (!snap || snap.empty) break;
+
+      snap.forEach((d) => {
+        const docData = d.data() as Partial<DayLog>;
+        if (docData?.date && /^\d{4}-\d{2}-\d{2}$/.test(docData.date)) {
+          cloudLogs[docData.date] = {
+            date: docData.date,
+            entries: Array.isArray(docData.entries) ? docData.entries : [],
+            waterMl: Number(docData.waterMl) || 0,
+            steps: Number(docData.steps) || 0,
+            xpEarnedToday: Number(docData.xpEarnedToday) || 0,
+            mealsRewarded: Array.isArray(docData.mealsRewarded) ? docData.mealsRewarded : [],
+            bonusGoalsRewarded: Array.isArray(docData.bonusGoalsRewarded)
+              ? docData.bonusGoalsRewarded
+              : [],
+            coinsAwarded: Number(docData.coinsAwarded) || 0,
+          };
+          knownCloudDatesRef.current.add(docData.date);
+        }
+      });
+
+      if (snap.docs.length < pageSize) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+
+    return cloudLogs;
+  }, []);
+
   // Flush dirty account & dayLogs to Firestore cleanly in a single debounced batch
   const flushCloudSync = useCallback(async () => {
     const user = authUserRef.current;
@@ -301,13 +349,15 @@ export function useVitaChowState() {
         accountDirtyRef.current = false;
       }
 
-      // 2. Sync only modified dayLogs documents
+      // 2. Sync only modified dayLogs documents (only clear each date after its write succeeds)
       const datesToSync = Array.from(dirtyDatesRef.current);
-      dirtyDatesRef.current.clear();
 
       for (const dateId of datesToSync) {
         const dayLog = snapState.logsByDate[dateId];
-        if (!dayLog) continue;
+        if (!dayLog) {
+          dirtyDatesRef.current.delete(dateId);
+          continue;
+        }
         const dayRef = doc(db, 'users', uid, 'dayLogs', dateId);
         const payload = buildDayLogPayload(uid, dayLog);
 
@@ -323,11 +373,12 @@ export function useVitaChowState() {
               coinsAwarded: payload.coinsAwarded,
               updatedAt: serverTimestamp(),
             });
+            dirtyDatesRef.current.delete(dateId);
           } catch (err) {
-            // If deleted remotely, fall back to setDoc
             try {
               await setDoc(dayRef, payload);
               knownCloudDatesRef.current.add(dateId);
+              dirtyDatesRef.current.delete(dateId);
             } catch {
               handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/dayLogs/${dateId}`);
             }
@@ -336,6 +387,7 @@ export function useVitaChowState() {
           try {
             await setDoc(dayRef, payload);
             knownCloudDatesRef.current.add(dateId);
+            dirtyDatesRef.current.delete(dateId);
           } catch (err) {
             handleFirestoreError(err, OperationType.CREATE, `users/${uid}/dayLogs/${dateId}`);
           }
@@ -344,16 +396,18 @@ export function useVitaChowState() {
 
       setSyncStatus('synced');
       setLastSyncedAt(Date.now());
-    } catch {
+      setAuthError(null);
+    } catch (err) {
       setSyncStatus('error');
+      setAuthError(formatFirestoreErrorMessage(err));
     } finally {
       flushingRef.current = false;
-      // If mutations happened mid-flight, schedule follow-up flush
-      if (accountDirtyRef.current || dirtyDatesRef.current.size > 0) {
+      // Only auto-retry if changes arrived while no error state is active
+      if ((accountDirtyRef.current || dirtyDatesRef.current.size > 0) && !flushingRef.current) {
         if (flushTimerRef.current) window.clearTimeout(flushTimerRef.current);
         flushTimerRef.current = window.setTimeout(() => {
           flushCloudSync();
-        }, 800);
+        }, 1200);
       }
     }
   }, []);
@@ -369,6 +423,90 @@ export function useVitaChowState() {
     },
     [flushCloudSync]
   );
+
+  // Full bidirectional Cloud Sync (pushes any local account/log backups, then refreshes from Firestore)
+  const syncNow = useCallback(async () => {
+    const user = authUserRef.current;
+    if (!user || !user.emailVerified || !cloudHydratedRef.current) return;
+
+    accountDirtyRef.current = true;
+    const localDates = Object.keys(latestStateRef.current.logsByDate);
+    for (const d of localDates) {
+      if (!knownCloudDatesRef.current.has(d)) {
+        dirtyDatesRef.current.add(d);
+      }
+    }
+
+    await flushCloudSync();
+
+    try {
+      setSyncStatus('syncing');
+      const uid = user.uid;
+      const userRef = doc(db, 'users', uid);
+      const [userSnap, cloudLogs] = await Promise.all([
+        getDoc(userRef).catch((err) => {
+          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+          return null;
+        }),
+        fetchAllCloudDayLogs(uid),
+      ]);
+
+      if (userSnap && userSnap.exists()) {
+        const data = userSnap.data();
+        setState((prev) => {
+          const mergedLogs = { ...cloudLogs };
+          // Keep any local dirty dates ahead of cloud
+          for (const dirtyDate of dirtyDatesRef.current) {
+            if (prev.logsByDate[dirtyDate]) {
+              mergedLogs[dirtyDate] = prev.logsByDate[dirtyDate];
+            }
+          }
+          return {
+            profile: accountDirtyRef.current
+              ? prev.profile
+              : sanitizeProfileForFirestore({ ...DEFAULT_PROFILE, ...(data.profile || {}) }),
+            logsByDate: mergedLogs,
+            activeCharacterId: accountDirtyRef.current
+              ? prev.activeCharacterId
+              : data.activeCharacterId || prev.activeCharacterId,
+            characterXpMap: accountDirtyRef.current
+              ? prev.characterXpMap
+              : data.characterXpMap || prev.characterXpMap,
+            coins: accountDirtyRef.current
+              ? prev.coins
+              : typeof data.coins === 'number'
+                ? data.coins
+                : prev.coins,
+            unlockedCosmetics: accountDirtyRef.current
+              ? prev.unlockedCosmetics
+              : Array.isArray(data.unlockedCosmetics)
+                ? data.unlockedCosmetics
+                : prev.unlockedCosmetics,
+            equippedCosmetics: accountDirtyRef.current
+              ? prev.equippedCosmetics
+              : data.equippedCosmetics || prev.equippedCosmetics,
+            showCosmetics: accountDirtyRef.current
+              ? prev.showCosmetics
+              : typeof data.showCosmetics === 'boolean'
+                ? data.showCosmetics
+                : prev.showCosmetics,
+            bonusStreakDays: accountDirtyRef.current
+              ? prev.bonusStreakDays
+              : typeof data.bonusStreakDays === 'number'
+                ? data.bonusStreakDays
+                : prev.bonusStreakDays,
+          };
+        });
+      }
+
+      setSyncStatus('synced');
+      setLastSyncedAt(Date.now());
+      setAuthError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setAuthError(formatFirestoreErrorMessage(err));
+    }
+  }, [flushCloudSync, fetchAllCloudDayLogs]);
 
   // Flush pending writes when hiding/leaving tab
   useEffect(() => {
@@ -445,20 +583,14 @@ export function useVitaChowState() {
 
       try {
         const userRef = doc(db, 'users', uid);
-        const logsQuery = query(
-          collection(db, 'users', uid, 'dayLogs'),
-          where('ownerId', '==', uid),
-          limit(45)
-        );
 
-        // Run user account + recent logs queries in parallel to cut login latency in half
-        const [userSnap, logsSnap] = await Promise.all([
+        // Run user account + paginated all-days logs queries in parallel
+        const [userSnap, cloudLogs] = await Promise.all([
           getDoc(userRef).catch((err) => {
             handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+            return null;
           }),
-          getDocs(logsQuery).catch((err) => {
-            handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayLogs`);
-          }),
+          fetchAllCloudDayLogs(uid),
         ]);
 
         if (!active || authSessionSeqRef.current !== sessionSeq) return;
@@ -467,32 +599,45 @@ export function useVitaChowState() {
           accountExistsInCloudRef.current = true;
           const data = userSnap.data();
 
-          const cloudLogs: Record<string, DayLog> = {};
-          logsSnap?.forEach((d) => {
-            const docData = d.data() as DayLog;
-            if (docData?.date) {
-              cloudLogs[docData.date] = {
-                date: docData.date,
-                entries: Array.isArray(docData.entries) ? docData.entries : [],
-                waterMl: Number(docData.waterMl) || 0,
-                steps: Number(docData.steps) || 0,
-                xpEarnedToday: Number(docData.xpEarnedToday) || 0,
-                mealsRewarded: Array.isArray(docData.mealsRewarded) ? docData.mealsRewarded : [],
-                bonusGoalsRewarded: Array.isArray(docData.bonusGoalsRewarded)
-                  ? docData.bonusGoalsRewarded
-                  : [],
-                coinsAwarded: Number(docData.coinsAwarded) || 0,
-              };
-              knownCloudDatesRef.current.add(docData.date);
+          // Safely preserve any unsynced pre-login guest dayLogs that have activity missing from cloud
+          const guestState = loadStateFromStorage(null);
+          const mergedLogs: Record<string, DayLog> = { ...cloudLogs };
+          let mergedGuestCount = 0;
+
+          for (const [dateId, guestLog] of Object.entries(guestState.logsByDate)) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateId)) continue;
+            const guestHasActivity =
+              guestLog.entries.length > 0 || guestLog.waterMl > 0 || guestLog.steps > 0;
+            if (!guestHasActivity) continue;
+
+            const existingCloud = mergedLogs[dateId];
+            const cloudIsEmpty =
+              !existingCloud ||
+              (existingCloud.entries.length === 0 &&
+                existingCloud.waterMl === 0 &&
+                existingCloud.steps === 0);
+
+            if (cloudIsEmpty) {
+              mergedLogs[dateId] = guestLog;
+              dirtyDatesRef.current.add(dateId);
+              mergedGuestCount++;
             }
-          });
+          }
+
+          if (mergedGuestCount > 0) {
+            try {
+              localStorage.removeItem(getStorageKey(null));
+            } catch {
+              // ignore
+            }
+          }
 
           const hydrated: PersistedVitaChowState = {
             profile: sanitizeProfileForFirestore({
               ...DEFAULT_PROFILE,
               ...(data.profile || {}),
             }),
-            logsByDate: cloudLogs,
+            logsByDate: mergedLogs,
             activeCharacterId: data.activeCharacterId || ALL_CHARACTERS[34].id,
             characterXpMap: data.characterXpMap || {},
             coins: typeof data.coins === 'number' ? data.coins : 30,
@@ -509,8 +654,16 @@ export function useVitaChowState() {
           setState(hydrated);
           cloudHydratedRef.current = true;
           setCloudReady(true);
-          setSyncStatus('synced');
-          setLastSyncedAt(Date.now());
+
+          if (dirtyDatesRef.current.size > 0) {
+            setSyncStatus('syncing');
+            setTimeout(() => {
+              flushCloudSync();
+            }, 150);
+          } else {
+            setSyncStatus('synced');
+            setLastSyncedAt(Date.now());
+          }
         } else {
           // Brand-new cloud account: preserve guest local state & seed cloud in a single batch
           const guestState = loadStateFromStorage(null);
@@ -571,7 +724,7 @@ export function useVitaChowState() {
       active = false;
       unsubAuth();
     };
-  }, []);
+  }, [fetchAllCloudDayLogs, flushCloudSync]);
 
   // Real-time cross-device onSnapshot listeners (strictly guarded against pending echoes & dirty local drafts)
   const uid = authUser?.uid ?? null;
@@ -1432,6 +1585,119 @@ export function useVitaChowState() {
     }
   }, [scheduleCloudFlush]);
 
+  const exportBackup = useCallback((): string => {
+    return JSON.stringify(
+      {
+        version: 1,
+        app: 'VitaChow',
+        exportedAt: new Date().toISOString(),
+        state: latestStateRef.current,
+      },
+      null,
+      2
+    );
+  }, []);
+
+  const importBackup = useCallback(
+    async (rawJson: string): Promise<{ ok: boolean; error?: string; restoredDays?: number }> => {
+      try {
+        const parsed = JSON.parse(rawJson) as {
+          state?: Partial<PersistedVitaChowState>;
+        } & Partial<PersistedVitaChowState>;
+        const candidate = parsed?.state && typeof parsed.state === 'object' ? parsed.state : parsed;
+
+        if (!candidate || typeof candidate !== 'object' || (!candidate.profile && !candidate.logsByDate)) {
+          return { ok: false, error: 'Invalid VitaChow backup file.' };
+        }
+
+        const validCharIds = new Set(ALL_CHARACTERS.map((c) => c.id));
+        const activeCharacterId =
+          typeof candidate.activeCharacterId === 'string' && validCharIds.has(candidate.activeCharacterId)
+            ? candidate.activeCharacterId
+            : ALL_CHARACTERS[34].id;
+
+        const cleanXpMap: Record<string, number> = {};
+        if (candidate.characterXpMap && typeof candidate.characterXpMap === 'object') {
+          for (const [k, v] of Object.entries(candidate.characterXpMap).slice(0, 60)) {
+            if (typeof k === 'string' && k.length > 0 && k.length <= 64) {
+              cleanXpMap[k] = Math.max(0, Math.min(MAX_CHARACTER_XP, Math.floor(Number(v) || 0)));
+            }
+          }
+        }
+
+        const cleanUnlocked = Array.isArray(candidate.unlockedCosmetics)
+          ? candidate.unlockedCosmetics
+              .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 64)
+              .slice(0, 100)
+          : [];
+
+        const cleanEquipped: Partial<Record<CosmeticSlot, string>> = {};
+        if (candidate.equippedCosmetics && typeof candidate.equippedCosmetics === 'object') {
+          for (const slot of ['head', 'shoulders', 'eyewear', 'aura'] as CosmeticSlot[]) {
+            const val = candidate.equippedCosmetics[slot];
+            if (typeof val === 'string' && val.length > 0 && val.length <= 64) {
+              cleanEquipped[slot] = val;
+            }
+          }
+        }
+
+        const cleanLogs: Record<string, DayLog> = {};
+        const restoredDateIds: string[] = [];
+        if (candidate.logsByDate && typeof candidate.logsByDate === 'object') {
+          for (const [dateId, rawLog] of Object.entries(candidate.logsByDate)) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateId) || !rawLog || typeof rawLog !== 'object') continue;
+            const logObj = rawLog as Partial<DayLog>;
+            cleanLogs[dateId] = {
+              date: dateId,
+              entries: Array.isArray(logObj.entries) ? logObj.entries.slice(0, 80) : [],
+              waterMl: Math.max(0, Math.min(25000, Number(logObj.waterMl) || 0)),
+              steps: Math.max(0, Math.min(200000, Math.floor(Number(logObj.steps) || 0))),
+              xpEarnedToday: Math.max(0, Math.min(200, Math.floor(Number(logObj.xpEarnedToday) || 0))),
+              mealsRewarded: Array.isArray(logObj.mealsRewarded) ? logObj.mealsRewarded.slice(0, 4) : [],
+              bonusGoalsRewarded: Array.isArray(logObj.bonusGoalsRewarded)
+                ? logObj.bonusGoalsRewarded.slice(0, 4)
+                : [],
+              coinsAwarded: Math.max(0, Math.min(20, Math.floor(Number(logObj.coinsAwarded) || 0))),
+            };
+            restoredDateIds.push(dateId);
+          }
+        }
+
+        const restoredState: PersistedVitaChowState = {
+          profile: sanitizeProfileForFirestore({
+            ...DEFAULT_PROFILE,
+            ...(candidate.profile || {}),
+          }),
+          logsByDate: cleanLogs,
+          activeCharacterId,
+          characterXpMap: cleanXpMap,
+          coins: Math.max(0, Math.min(1000000, Math.floor(Number(candidate.coins) || 0))),
+          unlockedCosmetics: cleanUnlocked,
+          equippedCosmetics: cleanEquipped,
+          showCosmetics: typeof candidate.showCosmetics === 'boolean' ? candidate.showCosmetics : true,
+          bonusStreakDays: Math.max(0, Math.min(5000, Math.floor(Number(candidate.bonusStreakDays) || 0))),
+        };
+
+        setState(restoredState);
+        undoStacksRef.current = { water: [], steps: [], food: [] };
+        setUndoVersion((v) => v + 1);
+
+        if (authUserRef.current?.emailVerified && cloudHydratedRef.current) {
+          accountDirtyRef.current = true;
+          for (const d of restoredDateIds) {
+            dirtyDatesRef.current.add(d);
+          }
+          await flushCloudSync();
+        }
+
+        return { ok: true, restoredDays: restoredDateIds.length };
+      } catch {
+        return { ok: false, error: 'Could not parse backup file. Make sure it is a valid VitaChow .json backup.' };
+      }
+    },
+    [flushCloudSync]
+  );
+
   return {
     state,
     selectedDate,
@@ -1469,6 +1735,8 @@ export function useVitaChowState() {
     lastSyncedAt,
     loginWithGoogle,
     logout,
-    syncNow: flushCloudSync,
+    syncNow,
+    exportBackup,
+    importBackup,
   };
 }
