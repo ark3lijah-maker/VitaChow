@@ -43,6 +43,8 @@ interface AccountModalProps {
   onImportBackup: (
     rawJson: string
   ) => Promise<{ ok: boolean; error?: string; restoredDays?: number }>;
+  stepTrackingActive?: boolean;
+  stepTrackingAwaitingTap?: boolean;
 }
 
 export function AccountModal({
@@ -65,6 +67,8 @@ export function AccountModal({
   onSyncNow,
   onExportBackup,
   onImportBackup,
+  stepTrackingActive,
+  stepTrackingAwaitingTap,
 }: AccountModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupNotice, setBackupNotice] = useState<{
@@ -320,19 +324,28 @@ export function AccountModal({
 
             {backupSummaryCard}
 
-            <div className="flex items-center justify-between text-xs bg-zinc-950/60 border border-zinc-800/70 rounded-xl px-3.5 py-2.5">
-              <span className="inline-flex items-center gap-1.5 text-zinc-200">
-                {syncStatus === 'syncing' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
-                ) : syncStatus === 'synced' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <CloudOff className="w-3.5 h-3.5 text-amber-400" />
+            <div className="flex items-center justify-between gap-2 text-xs bg-zinc-950/60 border border-zinc-800/70 rounded-xl px-3.5 py-2.5">
+              <div className="min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-zinc-200">
+                  {syncStatus === 'syncing' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                  ) : syncStatus === 'synced' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <CloudOff className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  {statusText}
+                </span>
+                {(stepTrackingActive || stepTrackingAwaitingTap) && (
+                  <div className="text-[11px] text-emerald-400/90 mt-0.5 pl-5">
+                    {stepTrackingActive
+                      ? 'Step tracker active'
+                      : 'Tap anywhere to allow step motion sensor'}
+                  </div>
                 )}
-                {statusText}
-              </span>
+              </div>
               {lastSyncedAt && (
-                <span className="font-mono-num text-zinc-500">
+                <span className="font-mono-num text-zinc-500 shrink-0">
                   {new Date(lastSyncedAt).toLocaleTimeString([], {
                     hour: '2-digit',
                     minute: '2-digit',

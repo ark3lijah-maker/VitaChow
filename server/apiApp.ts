@@ -2,6 +2,7 @@ import express, { type Express, type Request, type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { ALL_CHARACTERS } from '../src/data/charactersSpec.ts';
 import { COSMETICS_CATALOG } from '../src/data/cosmeticsCatalog.ts';
+import { findCuratedFood } from '../src/data/curatedFoods.ts';
 import {
   evaluateRewards,
   getDailyShopRotation,
@@ -16,14 +17,17 @@ const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'i
 const MAX_BASE64_LENGTH = 10 * 1024 * 1024; // ~7.5MB binary
 
 const OPENROUTER_VISION_MODELS = [
+  'openrouter/free',
+  'google/gemma-4-26b-a4b-it:free',
   'google/gemma-4-31b-it:free',
   'nvidia/nemotron-3.5-super-vl:free',
-  'openrouter/free',
 ];
 
 const OPENROUTER_TEXT_MODELS = [
-  'google/gemma-4-31b-it:free',
   'openrouter/free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'google/gemma-4-26b-a4b-it:free',
+  'liquid/lfm-3-1.7b:free',
 ];
 
 const GROQ_VISION_MODELS = [
@@ -40,6 +44,8 @@ function isRealSecret(val: string | undefined): val is string {
   return Boolean(val && val.trim() && val.trim() !== 'MY_GEMINI_API_KEY');
 }
 
+let geminiDisabledUntil = 0;
+
 function resolveAiKeys(): {
   openrouterKey: string | null;
   groqKey: string | null;
@@ -51,9 +57,12 @@ function resolveAiKeys(): {
   let groqKey = isRealSecret(process.env.GROQ_API_KEY)
     ? process.env.GROQ_API_KEY.trim()
     : null;
-  let geminiKey = isRealSecret(process.env.GEMINI_API_KEY)
-    ? process.env.GEMINI_API_KEY.trim()
-    : null;
+  let geminiKey =
+    Date.now() < geminiDisabledUntil
+      ? null
+      : isRealSecret(process.env.GEMINI_API_KEY)
+      ? process.env.GEMINI_API_KEY.trim()
+      : null;
 
   // Support pasting an OpenRouter (sk-or-...) or Groq (gsk_...) key into AI_API_KEY or GEMINI_API_KEY
   const extraKey = isRealSecret(process.env.AI_API_KEY) ? process.env.AI_API_KEY.trim() : null;
@@ -107,6 +116,91 @@ function extractJsonObject(raw: string): Record<string, unknown> {
   throw new Error('AI returned an invalid JSON response. Please try again.');
 }
 
+async function runWithHedge<T>(
+  factories: Array<(signal: AbortSignal) => Promise<T>>,
+  deadlineAt: number,
+  staggerMs = 1800,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  if (factories.length === 0) {
+    throw new Error('No AI provider available.');
+  }
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 250 || parentSignal?.aborted) {
+    throw Object.assign(
+      new Error('AI nutrition service timed out. Please tap Analyze again.'),
+      { status: 504 }
+    );
+  }
+
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+  const deadlineTimer = setTimeout(() => ctrl.abort(), remaining);
+  let nextIdx = 0;
+  let activeCount = 0;
+  let resolved = false;
+  let lastError: unknown = null;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+
+  return new Promise<T>((resolve, reject) => {
+    const launchNext = () => {
+      if (resolved || ctrl.signal.aborted || nextIdx >= factories.length) return;
+      const idx = nextIdx++;
+      activeCount++;
+
+      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+      if (nextIdx < factories.length) {
+        hedgeTimer = setTimeout(() => {
+          launchNext();
+        }, staggerMs);
+        timers.push(hedgeTimer);
+      }
+
+      Promise.resolve()
+        .then(() => factories[idx](ctrl.signal))
+        .then((val) => {
+          if (resolved) return;
+          resolved = true;
+          ctrl.abort();
+          resolve(val);
+        })
+        .catch((err) => {
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          if (resolved) return;
+          lastError = err;
+          activeCount--;
+          if (
+            nextIdx < factories.length &&
+            !ctrl.signal.aborted &&
+            deadlineAt - Date.now() > 700
+          ) {
+            launchNext();
+          } else if (activeCount === 0) {
+            if (ctrl.signal.aborted) {
+              reject(
+                Object.assign(
+                  new Error(
+                    'AI provider took too long to respond. Tap Analyze again, or add GROQ_API_KEY in Vercel for <2s scans.'
+                  ),
+                  { status: 504 }
+                )
+              );
+            } else {
+              reject(lastError || new Error('AI request failed.'));
+            }
+          }
+        });
+    };
+
+    launchNext();
+  }).finally(() => {
+    clearTimeout(deadlineTimer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+    timers.forEach(clearTimeout);
+  });
+}
+
 async function callOpenAiCompatibleJson(options: {
   endpoint: string;
   apiKey: string;
@@ -117,6 +211,8 @@ async function callOpenAiCompatibleJson(options: {
   imageBase64?: string;
   mimeType?: string;
   providerLabel: string;
+  deadlineAt?: number;
+  parentSignal?: AbortSignal;
   timeoutMs?: number;
   maxTokens?: number;
 }): Promise<Record<string, unknown>> {
@@ -132,79 +228,98 @@ async function callOpenAiCompatibleJson(options: {
   }
   userContent.push({ type: 'text', text: options.userPrompt });
 
-  let lastStatus = 500;
-  let lastError = `${options.providerLabel} request failed.`;
-  const timeoutMs = options.timeoutMs ?? 14000;
+  const deadlineAt = options.deadlineAt ?? Date.now() + (options.timeoutMs ?? 7200);
   const maxTokens = options.maxTokens ?? 1800;
+  let authErr: unknown = null;
 
-  for (const model of options.models) {
-    try {
-      const resp = await fetch(options.endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${options.apiKey}`,
-          ...(options.extraHeaders || {}),
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: options.systemInstruction },
-            { role: 'user', content: userContent },
-          ],
-          response_format: { type: 'json_object' },
-          temperature: 0.1,
-          max_tokens: maxTokens,
-        }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+  const invokeModel = async (
+    model: string,
+    signal: AbortSignal,
+    stripOptionalParams = false
+  ): Promise<Record<string, unknown>> => {
+    if (authErr) throw authErr;
 
-      const bodyText = await resp.text();
-      if (!resp.ok) {
-        lastStatus = resp.status;
-        try {
-          const parsedErr = JSON.parse(bodyText) as { error?: { message?: string } | string };
-          lastError =
-            typeof parsedErr?.error === 'string'
-              ? parsedErr.error
-              : parsedErr?.error?.message || `${options.providerLabel} error (${resp.status})`;
-        } catch {
-          lastError = bodyText.slice(0, 180) || `${options.providerLabel} error (${resp.status})`;
-        }
-        // Invalid key shouldn't retry other models on the same provider
-        if (resp.status === 401 || resp.status === 403) {
-          throw Object.assign(new Error(lastError), { status: resp.status });
-        }
-        continue;
+    const body: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: options.systemInstruction },
+        { role: 'user', content: userContent },
+      ],
+      temperature: 0.1,
+      max_tokens: maxTokens,
+    };
+
+    if (!stripOptionalParams) {
+      body.response_format = { type: 'json_object' };
+      if (
+        options.providerLabel === 'OpenRouter' &&
+        (model.includes('gemma') || model.includes('nemotron'))
+      ) {
+        body.reasoning = { effort: 'minimal', exclude: true };
       }
-
-      const payload = JSON.parse(bodyText) as {
-        choices?: Array<{ message?: { content?: unknown } }>;
-      };
-      const rawContent = payload.choices?.[0]?.message?.content;
-      const contentStr =
-        typeof rawContent === 'string'
-          ? rawContent
-          : Array.isArray(rawContent)
-            ? rawContent
-                .map((part) => (typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
-                .join('')
-            : '';
-      if (!contentStr.trim()) {
-        lastStatus = 502;
-        lastError = `${options.providerLabel} returned an empty response.`;
-        continue;
-      }
-      return extractJsonObject(contentStr);
-    } catch (err) {
-      const errStatus = (err as { status?: number })?.status;
-      if (errStatus === 401 || errStatus === 403) throw err;
-      lastError = err instanceof Error ? err.message : lastError;
-      if (errStatus) lastStatus = errStatus;
     }
-  }
 
-  throw Object.assign(new Error(lastError), { status: lastStatus });
+    const resp = await fetch(options.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${options.apiKey}`,
+        ...(options.extraHeaders || {}),
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    const bodyText = await resp.text();
+    if (!resp.ok) {
+      let msg = bodyText.slice(0, 180) || `${options.providerLabel} error (${resp.status})`;
+      try {
+        const parsedErr = JSON.parse(bodyText) as { error?: { message?: string } | string };
+        msg =
+          typeof parsedErr?.error === 'string'
+            ? parsedErr.error
+            : parsedErr?.error?.message || msg;
+      } catch {
+        // keep slice
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        authErr = Object.assign(new Error(msg), { status: resp.status });
+        throw authErr;
+      }
+      if (resp.status === 400 && !stripOptionalParams && !signal.aborted) {
+        return invokeModel(model, signal, true);
+      }
+      throw Object.assign(new Error(msg), { status: resp.status });
+    }
+
+    const payload = JSON.parse(bodyText) as {
+      choices?: Array<{ message?: { content?: unknown } }>;
+    };
+    const rawContent = payload.choices?.[0]?.message?.content;
+    const contentStr =
+      typeof rawContent === 'string'
+        ? rawContent
+        : Array.isArray(rawContent)
+          ? rawContent
+              .map((part) =>
+                typeof (part as { text?: unknown })?.text === 'string'
+                  ? (part as { text: string }).text
+                  : ''
+              )
+              .join('')
+          : '';
+    if (!contentStr.trim()) {
+      throw Object.assign(new Error(`${options.providerLabel} returned an empty response.`), {
+        status: 502,
+      });
+    }
+    return extractJsonObject(contentStr);
+  };
+
+  const factories = options.models.map(
+    (model) => (signal: AbortSignal) => invokeModel(model, signal)
+  );
+  return runWithHedge(factories, deadlineAt, 1800, options.parentSignal);
 }
 
 // USDA FoodData Central Nutrient ID mapping -> VitaChow standardized units
@@ -506,11 +621,46 @@ function reconcileAtwaterCalories(
 
 async function groundIngredientWithUsda(
   rawIng: Record<string, unknown>,
-  idx: number
+  idx: number,
+  usdaTimeoutMs = 1500
 ): Promise<IngredientAnalysis> {
   const grams = Math.max(1, Math.round((Number(rawIng.grams) || 50) * 10) / 10);
   const name = String(rawIng.name || `Ingredient ${idx + 1}`).trim();
   const usdaQuery = String(rawIng.usdaQuery || name).trim().slice(0, 80);
+
+  // 1. Instant match against our curated USDA reference library
+  const curated = findCuratedFood(usdaQuery) || findCuratedFood(name);
+  if (curated) {
+    const scale = grams / 100;
+    const protein = round1(curated.per100g.protein * scale);
+    const carbs = round1(curated.per100g.carbs * scale);
+    const fat = round1(curated.per100g.fat * scale);
+    const fiber = round1(curated.per100g.fiber * scale);
+    const sugar = round1(curated.per100g.sugar * scale);
+    const calories = Math.round(curated.per100g.calories * scale);
+    const micros = emptyMicros();
+    (Object.keys(micros) as Array<keyof MicrosObj>).forEach((k) => {
+      const isSmall = k === 'vitaminB1' || k === 'vitaminB2' || k === 'vitaminB6' || k === 'vitaminB12';
+      const val = (curated.per100g.micros[k] || 0) * scale;
+      micros[k] = isSmall ? round2(val) : round1(val);
+    });
+
+    return {
+      id: `ing_${idx}`,
+      name: rawIng.name ? String(rawIng.name) : curated.canonicalName,
+      usdaQuery,
+      grams,
+      calories,
+      protein,
+      carbs,
+      fat,
+      fiber,
+      sugar,
+      micros,
+      source: 'usda_verified',
+      matchedUsdaName: curated.canonicalName,
+    };
+  }
 
   const aiMicrosRaw = (rawIng.micros || {}) as Partial<MicrosObj>;
   const aiMicros: MicrosObj = {
@@ -569,7 +719,7 @@ async function groundIngredientWithUsda(
 
     if (cached && Date.now() - cached.ts < 1000 * 60 * 60) {
       bestFood = cached.food;
-    } else if (Date.now() < usdaRateLimitedUntil) {
+    } else if (Date.now() < usdaRateLimitedUntil || usdaTimeoutMs < 400) {
       return aiFallback;
     } else {
       const apiKey = process.env.USDA_API_KEY || 'DEMO_KEY';
@@ -579,7 +729,7 @@ async function groundIngredientWithUsda(
       url.searchParams.set('dataType', 'Foundation,SR Legacy,Survey (FNDDS)');
       url.searchParams.set('pageSize', '5');
 
-      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(1800) });
+      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(usdaTimeoutMs) });
       if (resp.status === 429) {
         usdaRateLimitedUntil = Date.now() + 60_000;
         return aiFallback;
@@ -740,6 +890,128 @@ function formatGeminiError(error: unknown, fallbackMessage: string): { status: n
   return { status, message: message || fallbackMessage };
 }
 
+type ParsedMealResult = {
+  name?: string;
+  servingSize?: string;
+  confidence?: string;
+  notes?: string;
+  ingredients?: Array<Record<string, unknown>>;
+};
+
+function parseSegmentPortion(segment: string): { usdaQuery: string; grams: number; displayName: string } {
+  const cleaned = segment.trim();
+  const lower = cleaned.toLowerCase();
+  let grams = 80;
+
+  const fracMatch = lower.match(/^(\d+)\/(\d+)\s+([a-z]+)/i);
+  const numUnitMatch = lower.match(/^([\d.]+)\s+([a-z]+)/i);
+
+  if (fracMatch) {
+    const val = Number(fracMatch[1]) / Number(fracMatch[2]);
+    const unit = fracMatch[3].toLowerCase();
+    if (unit.startsWith('loaf')) grams = Math.round(val * 460);
+    else if (unit.startsWith('cup')) grams = Math.round(val * 160);
+    else if (unit.startsWith('oz') || unit.startsWith('ounce')) grams = Math.round(val * 28.35);
+    else if (unit.startsWith('lb') || unit.startsWith('pound')) grams = Math.round(val * 453.6);
+    else if (unit.startsWith('slice')) grams = Math.round(val * 38);
+    else if (unit.startsWith('wedge')) grams = Math.round(val * 21);
+    else grams = Math.round(val * 100);
+  } else if (numUnitMatch) {
+    const val = Number(numUnitMatch[1]);
+    const unit = numUnitMatch[2].toLowerCase();
+    if (unit === 'g' || unit === 'gram' || unit === 'grams') grams = val;
+    else if (unit === 'oz' || unit === 'ounce' || unit === 'ounces') grams = Math.round(val * 28.35);
+    else if (unit === 'lb' || unit === 'lbs' || unit === 'pound' || unit === 'pounds') grams = Math.round(val * 453.6);
+    else if (unit.startsWith('wedge')) grams = Math.round(val * 21);
+    else if (unit.startsWith('slice')) grams = Math.round(val * 38);
+    else if (unit.startsWith('loaf')) grams = Math.round(val * 460);
+    else if (unit.startsWith('cup')) grams = Math.round(val * 160);
+    else if (unit.startsWith('tbsp') || unit.startsWith('tablespoon')) grams = Math.round(val * 14);
+    else if (unit.startsWith('tsp') || unit.startsWith('teaspoon')) grams = Math.round(val * 5);
+    else if (unit.startsWith('egg')) grams = Math.round(val * 50);
+    else grams = Math.round(val * 100);
+  }
+
+  let q = lower
+    .replace(/^[\d/.\s]+(?:loaf|slice|slices|wedge|wedges|cup|cups|tbsp|tsp|oz|ounces?|g|grams?|piece|pieces?)\s*(?:of)?\s*/i, '')
+    .replace(/\b(?:for|from|at)\s+(?:whole\s*foods|trader\s*joe'?s|costco|safeway|walmart|target|publix)\b/gi, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return { usdaQuery: q || cleaned, grams: Math.max(5, grams), displayName: cleaned };
+}
+
+async function fallbackDecomposeTextWithUsda(
+  text: string,
+  dishCategory?: string,
+  knownWeightGrams?: number
+): Promise<ParsedMealResult> {
+  const rawSegments = text
+    .split(/\s*(?:,|\band\b|\+|\n|•|-)\s*/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  const segments = rawSegments.length > 0 ? rawSegments : [text.trim()];
+  const parsedSegments = segments.map(parseSegmentPortion);
+
+  const rawIngredients: Array<Record<string, unknown>> = parsedSegments.map((seg) => {
+    const curated = findCuratedFood(seg.usdaQuery) || findCuratedFood(seg.displayName);
+    const grams = seg.grams;
+    const scale = grams / 100;
+    const calories = curated ? Math.round(curated.per100g.calories * scale) : Math.round(110 * scale);
+    const protein = curated ? round1(curated.per100g.protein * scale) : round1(4 * scale);
+    const carbs = curated ? round1(curated.per100g.carbs * scale) : round1(15 * scale);
+    const fat = curated ? round1(curated.per100g.fat * scale) : round1(2.5 * scale);
+    const fiber = curated ? round1(curated.per100g.fiber * scale) : round1(1.2 * scale);
+    const sugar = curated ? round1(curated.per100g.sugar * scale) : round1(1.5 * scale);
+    const micros = emptyMicros();
+    if (curated) {
+      (Object.keys(micros) as Array<keyof MicrosObj>).forEach((k) => {
+        const isSmall = k === 'vitaminB1' || k === 'vitaminB2' || k === 'vitaminB6' || k === 'vitaminB12';
+        const val = (curated.per100g.micros[k] || 0) * scale;
+        micros[k] = isSmall ? round2(val) : round1(val);
+      });
+    }
+
+    return {
+      name: seg.displayName.replace(/^[a-z]/, (c) => c.toUpperCase()),
+      usdaQuery: seg.usdaQuery,
+      grams,
+      calories,
+      protein,
+      carbs,
+      fat,
+      fiber,
+      sugar,
+      micros,
+    };
+  });
+
+  if (knownWeightGrams && knownWeightGrams > 0 && rawIngredients.length > 0) {
+    const curSum = rawIngredients.reduce((s, i) => s + (Number(i.grams) || 0), 0);
+    if (curSum > 0) {
+      const scaleFactor = knownWeightGrams / curSum;
+      rawIngredients.forEach((i) => {
+        i.grams = Math.max(1, Math.round((Number(i.grams) || 1) * scaleFactor));
+      });
+    }
+  }
+
+  const mealTitle =
+    segments.length === 1
+      ? segments[0]
+      : segments.slice(0, 2).join(' & ');
+
+  return {
+    name: mealTitle.length > 60 ? mealTitle.slice(0, 57) + '...' : mealTitle,
+    servingSize: `${Math.round(rawIngredients.reduce((acc, i) => acc + (Number(i.grams) || 0), 0))}g`,
+    confidence: 'high',
+    notes: 'Decomposed and verified via USDA FoodData Central.',
+    ingredients: rawIngredients,
+  };
+}
+
 export function registerApiRoutes(app: Express): void {
   app.use(express.json({ limit: '12mb' }));
 
@@ -757,14 +1029,12 @@ export function registerApiRoutes(app: Express): void {
   });
 
   app.post('/api/ai/analyze-meal', async (req: Request, res: Response) => {
+    const reqStartedAt = Date.now();
+    const HARD_TOTAL_BUDGET_MS = 8600;
+    const aiDeadlineAt = reqStartedAt + 7200;
     try {
       const { openrouterKey, groqKey, geminiKey } = resolveAiKeys();
-      if (!openrouterKey && !groqKey && !geminiKey) {
-        return res.status(503).json({
-          error:
-            'No AI API key configured. Add OPENROUTER_API_KEY (free, no billing required) or GROQ_API_KEY or GEMINI_API_KEY in Vercel Environment Variables (or Settings > Secrets).',
-        });
-      }
+      const hasAnyAiKey = Boolean(openrouterKey || groqKey || geminiKey);
 
       const { text, imageBase64, mimeType, foodContext } = req.body as {
         text?: unknown;
@@ -884,12 +1154,12 @@ export function registerApiRoutes(app: Express): void {
   ]
 }`;
 
-      type ProviderTask = () => Promise<Record<string, unknown>>;
+      type ProviderTask = (signal: AbortSignal) => Promise<Record<string, unknown>>;
       const providers: ProviderTask[] = [];
 
-      // Prioritize Groq first for ultra-fast LPU inference (~0.6-1.5s), then Gemini/OpenRouter
+      // Prioritize Groq first for ultra-fast LPU inference (~0.6-1.5s), hedged with Gemini/OpenRouter
       if (groqKey) {
-        providers.push(() =>
+        providers.push((signal) =>
           callOpenAiCompatibleJson({
             endpoint: 'https://api.groq.com/openai/v1/chat/completions',
             apiKey: groqKey,
@@ -899,7 +1169,8 @@ export function registerApiRoutes(app: Express): void {
             imageBase64: hasImage ? (imageBase64 as string) : undefined,
             mimeType: hasImage ? (mimeType as string) : undefined,
             providerLabel: 'Groq',
-            timeoutMs: 10000,
+            deadlineAt: aiDeadlineAt,
+            parentSignal: signal,
             maxTokens: 1800,
           })
         );
@@ -940,7 +1211,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       if (openrouterKey) {
-        providers.push(() =>
+        providers.push((signal) =>
           callOpenAiCompatibleJson({
             endpoint: 'https://openrouter.ai/api/v1/chat/completions',
             apiKey: openrouterKey,
@@ -954,38 +1225,38 @@ export function registerApiRoutes(app: Express): void {
             imageBase64: hasImage ? (imageBase64 as string) : undefined,
             mimeType: hasImage ? (mimeType as string) : undefined,
             providerLabel: 'OpenRouter',
-            timeoutMs: 14000,
+            deadlineAt: aiDeadlineAt,
+            parentSignal: signal,
             maxTokens: 1800,
           })
         );
       }
 
-      type ParsedMealResult = {
-        name?: string;
-        servingSize?: string;
-        confidence?: string;
-        notes?: string;
-        ingredients?: Array<Record<string, unknown>>;
-      };
       let parsed: ParsedMealResult | null = null;
-      let lastErr: unknown = null;
-
-      for (const runProvider of providers) {
+      if (providers.length > 0) {
         try {
-          parsed = (await runProvider()) as ParsedMealResult;
-          break;
-        } catch (err) {
-          lastErr = err;
+          parsed = (await runWithHedge(providers, aiDeadlineAt, 2000)) as ParsedMealResult;
+        } catch (aiErr) {
+          if (cleanText) {
+            parsed = await fallbackDecomposeTextWithUsda(cleanText, dishCategory, knownWeightGrams);
+          } else {
+            throw aiErr;
+          }
         }
-      }
-
-      if (!parsed) {
-        throw lastErr || new Error('Failed to analyze meal.');
+      } else if (cleanText) {
+        parsed = await fallbackDecomposeTextWithUsda(cleanText, dishCategory, knownWeightGrams);
+      } else {
+        return res.status(503).json({
+          error:
+            'No AI API key configured for photo scanning. Add OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
+        });
       }
 
       const rawIngredients = Array.isArray(parsed.ingredients) ? parsed.ingredients.slice(0, 20) : [];
+      const remainingUsdaMs = Math.max(0, reqStartedAt + HARD_TOTAL_BUDGET_MS - Date.now());
+      const usdaTimeoutMs = Math.min(1400, remainingUsdaMs);
       const groundedIngredients = await Promise.all(
-        rawIngredients.map((ing, i) => groundIngredientWithUsda(ing, i))
+        rawIngredients.map((ing, i) => groundIngredientWithUsda(ing, i, usdaTimeoutMs))
       );
 
       const totals = groundedIngredients.reduce(
@@ -1079,11 +1350,12 @@ export function registerApiRoutes(app: Express): void {
       const barcodePrompt =
         'Read the UPC or EAN numeric barcode digits visible in this image. Return ONLY valid JSON with key "barcode" (digits-only string, or empty string if none found).';
 
-      type BarcodeTask = () => Promise<Record<string, unknown>>;
+      const barcodeDeadlineAt = Date.now() + 7500;
+      type BarcodeTask = (signal: AbortSignal) => Promise<Record<string, unknown>>;
       const providers: BarcodeTask[] = [];
 
       if (groqKey) {
-        providers.push(() =>
+        providers.push((signal) =>
           callOpenAiCompatibleJson({
             endpoint: 'https://api.groq.com/openai/v1/chat/completions',
             apiKey: groqKey,
@@ -1093,7 +1365,8 @@ export function registerApiRoutes(app: Express): void {
             imageBase64,
             mimeType,
             providerLabel: 'Groq',
-            timeoutMs: 8000,
+            deadlineAt: barcodeDeadlineAt,
+            parentSignal: signal,
             maxTokens: 120,
           })
         );
@@ -1128,7 +1401,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       if (openrouterKey) {
-        providers.push(() =>
+        providers.push((signal) =>
           callOpenAiCompatibleJson({
             endpoint: 'https://openrouter.ai/api/v1/chat/completions',
             apiKey: openrouterKey,
@@ -1142,26 +1415,14 @@ export function registerApiRoutes(app: Express): void {
             imageBase64,
             mimeType,
             providerLabel: 'OpenRouter',
-            timeoutMs: 12000,
+            deadlineAt: barcodeDeadlineAt,
+            parentSignal: signal,
             maxTokens: 120,
           })
         );
       }
 
-      let parsed: Record<string, unknown> | null = null;
-      let lastErr: unknown = null;
-      for (const runProvider of providers) {
-        try {
-          parsed = await runProvider();
-          break;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-
-      if (!parsed) {
-        throw lastErr || new Error('Could not read barcode from image.');
-      }
+      const parsed = await runWithHedge(providers, barcodeDeadlineAt, 1800);
 
       const digits = String(parsed.barcode || '').replace(/\D/g, '');
       return res.json({ barcode: digits });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -12,6 +12,7 @@ import type { MealType } from './types/nutrition';
 import { getCharacterById, getCharacterLevelProgress } from './data/charactersSpec';
 import { getCleanLogoDataUrl } from './utils/spriteRenderer';
 import { useVitaChowState } from './hooks/useVitaChowState';
+import { useStepCounter } from './hooks/useStepCounter';
 import { DailyLogView } from './components/DailyLogView';
 import { CharacterProfileView } from './components/CharacterProfileView';
 import { FoodScannerView } from './components/FoodScannerView';
@@ -31,7 +32,7 @@ const NAV_ITEMS: { id: NavTab; label: string; mobileLabel: string; icon: typeof 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('daily');
   const [scannerMeal, setScannerMeal] = useState<MealType>('breakfast');
-  const [logoSrc, setLogoSrc] = useState<string>('/assets/aistudio/IMG_3221_bd302507.jpeg');
+  const [logoSrc, setLogoSrc] = useState<string>('/assets/logo.png');
   const [accountOpen, setAccountOpen] = useState(false);
 
   const {
@@ -53,7 +54,6 @@ export default function App() {
     addWaterMl,
     setWaterMl,
     addSteps,
-    setExactSteps,
     undoByKind,
     undoAction,
     selectCharacter,
@@ -74,6 +74,97 @@ export default function App() {
     exportBackup,
     importBackup,
   } = useVitaChowState();
+
+  const {
+    sensor: stepSensor,
+    startTracking: rawStartStepTracking,
+    stopTracking: rawStopStepTracking,
+    setSensitivity: setStepSensitivity,
+    toggleWakeLock: toggleStepWakeLock,
+  } = useStepCounter((delta) => {
+    if (authUser) addSteps(delta, false);
+  });
+
+  const userPausedStepsRef = useRef(false);
+
+  const handleStartStepTracking = useCallback(async () => {
+    if (!authUser) {
+      setAccountOpen(true);
+      return false;
+    }
+    userPausedStepsRef.current = false;
+    return rawStartStepTracking();
+  }, [authUser, rawStartStepTracking]);
+
+  const handleStopStepTracking = useCallback(() => {
+    userPausedStepsRef.current = true;
+    rawStopStepTracking();
+  }, [rawStopStepTracking]);
+
+  const handleLoginWithGoogle = useCallback(async () => {
+    userPausedStepsRef.current = false;
+    return loginWithGoogle();
+  }, [loginWithGoogle]);
+
+  const handleSyncNow = useCallback(async () => {
+    if (!authUser) return;
+    userPausedStepsRef.current = false;
+    // Trigger inside direct user tap so iOS motion permission can prompt seamlessly
+    if (stepSensor.supported && !stepSensor.tracking && stepSensor.permissionState !== 'denied') {
+      void rawStartStepTracking();
+    }
+    await syncNow();
+  }, [authUser, rawStartStepTracking, stepSensor.permissionState, stepSensor.supported, stepSensor.tracking, syncNow]);
+
+  // Stop tracking and reset manual pause flag when signed out so only logged-in users track steps
+  useEffect(() => {
+    if (authReady && !authUser) {
+      userPausedStepsRef.current = false;
+      rawStopStepTracking();
+    }
+  }, [authReady, authUser, rawStopStepTracking]);
+
+  // Automatically turn on the step tracker whenever the user is logged in and synced
+  useEffect(() => {
+    if (!authReady || !authUser || syncStatus !== 'synced') return;
+    if (userPausedStepsRef.current) return;
+    if (!stepSensor.supported || stepSensor.tracking || stepSensor.permissionState === 'denied') return;
+    if (stepSensor.awaitingTap) return;
+
+    void rawStartStepTracking();
+  }, [
+    authReady,
+    authUser,
+    syncStatus,
+    stepSensor.supported,
+    stepSensor.tracking,
+    stepSensor.permissionState,
+    stepSensor.awaitingTap,
+    rawStartStepTracking,
+  ]);
+
+  // On iOS Safari, if auto-start needs a user gesture, unlock on the very next tap anywhere
+  useEffect(() => {
+    if (!authReady || !authUser || syncStatus !== 'synced') return;
+    if (userPausedStepsRef.current || !stepSensor.awaitingTap || stepSensor.tracking) return;
+
+    const onFirstTap = () => {
+      if (!userPausedStepsRef.current) {
+        void rawStartStepTracking();
+      }
+    };
+    window.addEventListener('click', onFirstTap, { capture: true, once: true });
+    return () => {
+      window.removeEventListener('click', onFirstTap, { capture: true });
+    };
+  }, [
+    authReady,
+    authUser,
+    syncStatus,
+    stepSensor.awaitingTap,
+    stepSensor.tracking,
+    rawStartStepTracking,
+  ]);
 
   useEffect(() => {
     getCleanLogoDataUrl().then((cleanUrl) => {
@@ -103,11 +194,8 @@ export default function App() {
         <div className="absolute top-0 right-1/4 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl" />
       </div>
 
-      {/* Top scroll clearance so header & Sign In sit comfortably below mobile browser chrome/notches */}
-      <div className="h-10 sm:h-3 shrink-0" aria-hidden="true" />
-
       {/* Top Bar Contract: Brand — Nav Links — Primary Action */}
-      <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] bg-[#09090b]/85 backdrop-blur-xl border-b border-zinc-800/80 shadow-sm">
+      <header className="sticky top-0 z-30 pt-[max(env(safe-area-inset-top,0px),8px)] bg-[#09090b]/95 backdrop-blur-xl border-b border-zinc-800/80 shadow-sm">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
           {/* Zone 1: Brand Logo + Wordmark */}
           <button
@@ -115,11 +203,11 @@ export default function App() {
             onClick={() => setActiveTab('daily')}
             className="flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left focus:outline-none group"
           >
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-500/20 via-cyan-500/20 to-indigo-500/20 border border-emerald-500/30 flex items-center justify-center p-1 group-hover:border-emerald-400 transition-colors">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-500/20 via-cyan-500/20 to-indigo-500/20 border border-emerald-500/30 flex items-center justify-center p-0.5 overflow-hidden group-hover:border-emerald-400 transition-colors shadow-sm">
               <img
                 src={logoSrc}
                 alt="VitaChow"
-                referrerPolicy="no-referrer"
+                onError={() => setLogoSrc('/apple-touch-icon.png')}
                 className="w-full h-full object-contain shrink-0"
               />
             </div>
@@ -251,12 +339,17 @@ export default function App() {
             onUpdateFoodServings={updateFoodServings}
             onAddWaterMl={addWaterMl}
             onSetWaterMl={setWaterMl}
-            onAddSteps={addSteps}
-            onSetExactSteps={setExactSteps}
             undoByKind={undoByKind}
             onUndoAction={undoAction}
             onOpenScannerForMeal={openScannerForMeal}
             onOpenCharacterTab={() => setActiveTab('character')}
+            isLoggedIn={Boolean(authUser)}
+            onOpenAccount={() => setAccountOpen(true)}
+            stepSensor={stepSensor}
+            onStartStepTracking={handleStartStepTracking}
+            onStopStepTracking={handleStopStepTracking}
+            onSetStepSensitivity={setStepSensitivity}
+            onToggleStepWakeLock={toggleStepWakeLock}
           />
         )}
 
@@ -340,11 +433,13 @@ export default function App() {
         coins={state.coins}
         streakDays={streakDays}
         backedUpDaysCount={backedUpDaysCount}
-        onLoginGoogle={loginWithGoogle}
+        onLoginGoogle={handleLoginWithGoogle}
         onLogout={logout}
-        onSyncNow={syncNow}
+        onSyncNow={handleSyncNow}
         onExportBackup={exportBackup}
         onImportBackup={importBackup}
+        stepTrackingActive={stepSensor.tracking}
+        stepTrackingAwaitingTap={stepSensor.awaitingTap}
       />
     </div>
   );

@@ -29,7 +29,7 @@
       "destination": "https://gen-lang-client-0488195964.firebaseapp.com/__/firebase/:path*"
     },
     {
-      "source": "/((?!api/|__/|assets/|manifest\\.webmanifest).*)",
+      "source": "/((?!api/|__/|assets/|manifest\\.webmanifest|apple-touch-icon.*|favicon.*|icon-.*|.*\\.(?:png|ico|svg|jpg|jpeg|json|webmanifest)$).*)",
       "destination": "/index.html"
     }
   ]

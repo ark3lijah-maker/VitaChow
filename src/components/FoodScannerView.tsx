@@ -97,9 +97,18 @@ async function safeParseJsonResponse(resp: Response): Promise<Record<string, unk
     if (resp.status === 413) {
       return { error: 'Photo is too large to upload. Try a closer or lower-resolution photo.' };
     }
+    const isHtml = /<!doctype|<html|<head|<script/i.test(text);
+    if (isHtml) {
+      if (resp.status === 504 || resp.status === 502) {
+        return {
+          error: 'Meal analysis timed out. Tap Analyze again, or search directly in the USDA Database tab.',
+        };
+      }
+      return { error: `Server temporarily unavailable (${resp.status}). Please try again.` };
+    }
     const cleanText = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     return {
-      error: cleanText.slice(0, 180) || `Server error (${resp.status})`,
+      error: cleanText.slice(0, 140) || `Server error (${resp.status})`,
     };
   }
 }
@@ -359,10 +368,13 @@ export function FoodScannerView({
   const runAiAnalysis = async () => {
     setAiError(null);
     setAiLoading(true);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 14000);
     try {
       const resp = await fetch('/api/ai/analyze-meal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           text: mealText.trim(),
           imageBase64: imageBase64 || undefined,
@@ -389,9 +401,14 @@ export function FoodScannerView({
       setAiResult(item);
       setAiIngredients(ingList);
       setAiServings(1);
-    } catch {
-      setAiError('Network error while analyzing meal. Please check your connection and try again.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setAiError('Analysis took too long—please tap Analyze again.');
+      } else {
+        setAiError('Network error while analyzing meal. Please check your connection and try again.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setAiLoading(false);
     }
   };

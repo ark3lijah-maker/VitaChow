@@ -18,73 +18,7 @@ export function getCachedSheetCharacterCanvases(): HTMLCanvasElement[] | null {
 }
 
 export function getCleanLogoDataUrl(): Promise<string> {
-  if (logoPromise) return logoPromise;
-  logoPromise = new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve('/assets/aistudio/IMG_3221_bd302507.jpeg');
-        return;
-      }
-      ctx.drawImage(img, 0, 0);
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const { data, width, height } = imgData;
-
-      const visited = new Uint8Array(width * height);
-      const queue = new Int32Array(width * height);
-      let head = 0;
-      let tail = 0;
-
-      const isBgPixel = (idx: number): boolean => {
-        const p = idx * 4;
-        const r = data[p];
-        const g = data[p + 1];
-        const b = data[p + 2];
-        const max = Math.max(r, g, b);
-        const min = Math.min(r, g, b);
-        return max < 62 && max - min < 16;
-      };
-
-      const push = (x: number, y: number) => {
-        if (x < 0 || y < 0 || x >= width || y >= height) return;
-        const idx = y * width + x;
-        if (visited[idx] || !isBgPixel(idx)) return;
-        visited[idx] = 1;
-        queue[tail++] = idx;
-      };
-
-      for (let x = 0; x < width; x++) {
-        push(x, 0);
-        push(x, height - 1);
-      }
-      for (let y = 0; y < height; y++) {
-        push(0, y);
-        push(width - 1, y);
-      }
-
-      while (head < tail) {
-        const idx = queue[head++];
-        data[idx * 4 + 3] = 0;
-        const x = idx % width;
-        const y = (idx - x) / width;
-        push(x + 1, y);
-        push(x - 1, y);
-        push(x, y + 1);
-        push(x, y - 1);
-      }
-
-      ctx.putImageData(imgData, 0, 0);
-      resolve(canvas.toDataURL('image/png'));
-    };
-    img.onerror = () => resolve('/assets/aistudio/IMG_3221_bd302507.jpeg');
-    img.src = '/assets/aistudio/IMG_3221_bd302507.jpeg';
-  });
-  return logoPromise;
+  return Promise.resolve('/assets/logo.png');
 }
 
 export function getSheetCharacterCanvases(): Promise<HTMLCanvasElement[]> {

@@ -1305,29 +1305,15 @@ export function useVitaChowState() {
   );
 
   const addSteps = useCallback(
-    (deltaSteps: number, recordUndo = true) => {
-      const baseLog =
-        latestStateRef.current.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
-      const nextSteps = Math.max(0, Math.round(baseLog.steps + deltaSteps));
-      if (nextSteps === baseLog.steps) return;
+    (deltaSteps: number, recordUndo = false) => {
+      // Steps can only be recorded by live tracking while signed in (no manual add/subtract)
+      if (!authUserRef.current || deltaSteps <= 0 || recordUndo) return;
 
-      if (recordUndo) {
-        const diff = nextSteps - baseLog.steps;
-        awardXpAndSync(
-          { ...baseLog, steps: nextSteps },
-          {
-            kind: 'steps',
-            label: diff > 0 ? `+${diff} steps` : `${diff} steps`,
-            prevSteps: baseLog.steps,
-          }
-        );
-        return;
-      }
-
-      dirtyDatesRef.current.add(selectedDate);
+      const targetDate = getTodayDateStr();
+      dirtyDatesRef.current.add(targetDate);
       scheduleCloudFlush(1500);
       setState((prev) => {
-        const currLog = prev.logsByDate[selectedDate] ?? createEmptyDayLog(selectedDate);
+        const currLog = prev.logsByDate[targetDate] ?? createEmptyDayLog(targetDate);
         const updatedSteps = Math.max(0, Math.round(currLog.steps + deltaSteps));
         const nextLog: DayLog = { ...currLog, steps: updatedSteps };
 
@@ -1350,7 +1336,7 @@ export function useVitaChowState() {
           },
           logsByDate: {
             ...prev.logsByDate,
-            [selectedDate]: {
+            [targetDate]: {
               ...nextLog,
               bonusGoalsRewarded,
               xpEarnedToday: nextLog.xpEarnedToday + appliedXp,
@@ -1359,7 +1345,7 @@ export function useVitaChowState() {
         };
       });
     },
-    [selectedDate, awardXpAndSync, scheduleCloudFlush]
+    [scheduleCloudFlush]
   );
 
   const setExactSteps = useCallback(

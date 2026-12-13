@@ -7,8 +7,10 @@ import {
   Droplets,
   Flame,
   Footprints,
+  Lock,
   Plus,
   ScanLine,
+  Sun,
   Trash2,
   Undo2,
 } from 'lucide-react';
@@ -28,7 +30,7 @@ import {
   XP_PER_LEVEL,
 } from '../data/charactersSpec';
 import { mlToOz, ozToMl } from '../utils/nutritionCalculator';
-import { useStepCounter } from '../hooks/useStepCounter';
+import type { StepSensitivity, StepSensorState } from '../hooks/useStepCounter';
 import { CharacterAvatarCanvas } from './CharacterAvatarCanvas';
 import { NumericDraftInput } from './NumericDraftInput';
 import { emptyMicronutrients } from '../utils/nutritionCalculator';
@@ -60,12 +62,17 @@ interface DailyLogViewProps {
   onUpdateFoodServings: (entryId: string, servings: number) => void;
   onAddWaterMl: (deltaMl: number) => void;
   onSetWaterMl: (exactMl: number) => void;
-  onAddSteps: (deltaSteps: number, recordUndo?: boolean) => void;
-  onSetExactSteps: (exactSteps: number) => void;
   undoByKind: Record<UndoActionKind, UndoActionSummary | null>;
   onUndoAction: (kind: UndoActionKind) => void;
   onOpenScannerForMeal: (meal: MealType) => void;
   onOpenCharacterTab: () => void;
+  isLoggedIn: boolean;
+  onOpenAccount: () => void;
+  stepSensor: StepSensorState;
+  onStartStepTracking: () => Promise<boolean>;
+  onStopStepTracking: () => void;
+  onSetStepSensitivity: (mode: StepSensitivity) => void;
+  onToggleStepWakeLock: () => Promise<void>;
 }
 
 const MEALS: { id: MealType; label: string }[] = [
@@ -119,17 +126,19 @@ export function DailyLogView({
   onUpdateFoodServings,
   onAddWaterMl,
   onSetWaterMl,
-  onAddSteps,
-  onSetExactSteps,
   undoByKind,
   onUndoAction,
   onOpenScannerForMeal,
   onOpenCharacterTab,
+  isLoggedIn,
+  onOpenAccount,
+  stepSensor,
+  onStartStepTracking,
+  onStopStepTracking,
+  onSetStepSensitivity,
+  onToggleStepWakeLock,
 }: DailyLogViewProps) {
   const handleRemove = onRemoveFoodEntry;
-  const { sensor, startTracking, stopTracking } = useStepCounter((delta) =>
-    onAddSteps(delta, false)
-  );
   const [quickMeal, setQuickMeal] = useState<MealType | null>(null);
   const [quickName, setQuickName] = useState('');
   const [quickCals, setQuickCals] = useState(250);
@@ -172,6 +181,18 @@ export function DailyLogView({
 
   const stepGoal = profile.stepGoal || 8000;
   const stepPct = Math.min(100, Math.round((dayLog.steps / Math.max(1, stepGoal)) * 100));
+  const stepsRemaining = Math.max(0, stepGoal - dayLog.steps);
+  const strideMeters = (profile.heightCm || 172) * 0.00415;
+  const stepDistanceKm = (dayLog.steps * strideMeters) / 1000;
+  const stepDistanceLabel = profile.useImperialUnits
+    ? `${(stepDistanceKm * 0.621371).toFixed(2)} mi`
+    : `${stepDistanceKm.toFixed(2)} km`;
+  const stepBurnKcal = Math.round(dayLog.steps * 0.04 * ((profile.weightKg || 72) / 70));
+  const stepActiveMins = Math.round(dayLog.steps / 100);
+  const stepTimeLabel =
+    stepActiveMins >= 60
+      ? `${Math.floor(stepActiveMins / 60)}h ${stepActiveMins % 60}m`
+      : `${stepActiveMins}m`;
 
   const submitQuickAdd = (meal: MealType) => {
     const cleanName = quickName.trim() || 'Quick Entry';
@@ -808,41 +829,41 @@ export function DailyLogView({
             </div>
           </section>
 
-          {/* Real Step Counter */}
+          {/* Real Step Counter & Activity Tracker (Sign-In Required, Live Sensor Only) */}
           <section className="bg-[#121318] border border-zinc-800/80 rounded-2xl p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Footprints className="w-4 h-4 text-emerald-400" />
-                <h3 className="text-sm font-semibold text-zinc-100">Step Counter</h3>
+                <h3 className="text-sm font-semibold text-zinc-100">Step Tracker</h3>
               </div>
-              <div className="flex items-center gap-1.5">
-                {undoByKind.steps && (
-                  <button
-                    type="button"
-                    onClick={() => onUndoAction('steps')}
-                    title={`Take back: ${undoByKind.steps.label}`}
-                    className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] font-medium text-zinc-300 hover:text-zinc-100 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
-                  >
-                    <Undo2 className="w-3 h-3 text-emerald-400" />
-                    Undo
-                  </button>
-                )}
+              {isLoggedIn ? (
                 <button
                   type="button"
-                  onClick={() => (sensor.tracking ? stopTracking() : startTracking())}
+                  onClick={() =>
+                    stepSensor.tracking ? onStopStepTracking() : onStartStepTracking()
+                  }
                   className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                    sensor.tracking
+                    stepSensor.tracking
                       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
                       : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-zinc-700'
                   }`}
                 >
                   <Activity className="w-3.5 h-3.5" />
-                  {sensor.tracking ? 'Tracking Live' : 'Track Steps'}
+                  {stepSensor.tracking ? 'Tracking Live' : 'Track Steps'}
                 </button>
-              </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenAccount}
+                  className="px-2.5 py-1 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Lock className="w-3 h-3" />
+                  Sign In
+                </button>
+              )}
             </div>
 
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <div>
                 <span className="text-2xl font-semibold font-mono-num text-zinc-100">
                   {dayLog.steps.toLocaleString()}
@@ -851,67 +872,165 @@ export function DailyLogView({
                   / {stepGoal.toLocaleString()}
                 </span>
               </div>
-              <span className="text-xs font-mono-num text-emerald-300">{stepPct}%</span>
+              <div className="text-right font-mono-num">
+                <span className="text-xs font-semibold text-emerald-300">{stepPct}%</span>
+                <span className="ml-1.5 text-[11px] text-zinc-500">
+                  {stepsRemaining === 0 ? 'Goal hit' : `${stepsRemaining.toLocaleString()} left`}
+                </span>
+              </div>
             </div>
 
-            <div className="h-2 rounded-full bg-zinc-900 overflow-hidden">
+            <div className="relative h-2 rounded-full bg-zinc-900 overflow-hidden">
               <div
-                className="h-full bg-emerald-500 transition-all duration-300"
+                className="h-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
                 style={{ width: `${stepPct}%` }}
               />
+              <div className="absolute inset-y-0 left-1/4 w-px bg-zinc-950/60 pointer-events-none" />
+              <div className="absolute inset-y-0 left-1/2 w-px bg-zinc-950/60 pointer-events-none" />
+              <div className="absolute inset-y-0 left-3/4 w-px bg-zinc-950/60 pointer-events-none" />
             </div>
 
-            <div className="text-[11px] text-zinc-400 flex items-center justify-between">
-              <span>
-                {sensor.tracking
-                  ? `Accelerometer active${sensor.cadenceSpm > 0 ? ` · ${sensor.cadenceSpm} spm` : ''}`
-                  : sensor.permissionState === 'denied'
-                  ? 'Motion permission denied'
-                  : sensor.supported
-                  ? 'Tap Track Steps for live motion pedometer'
-                  : 'Log steps manually on desktop'}
-              </span>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="grid grid-cols-3 gap-2">
-                {[500, 1000, 2500].map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    onClick={() => onAddSteps(amt)}
-                    className="py-1.5 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-mono-num text-zinc-200 transition-colors"
-                  >
-                    +{amt}
-                  </button>
-                ))}
+            {/* Distance, Active Burn, Walk Time derived from user height & weight */}
+            <div className="grid grid-cols-3 gap-2">
+              <div className="bg-zinc-950/70 border border-zinc-800/70 rounded-xl px-2.5 py-2">
+                <div className="text-[10px] text-zinc-500 uppercase tracking-wide">Distance</div>
+                <div className="text-xs font-semibold font-mono-num text-zinc-100 mt-0.5">
+                  {stepDistanceLabel}
+                </div>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {[500, 1000, 2500].map((amt) => (
-                  <button
-                    key={-amt}
-                    type="button"
-                    disabled={dayLog.steps <= 0}
-                    onClick={() => onAddSteps(-amt)}
-                    className="py-1.5 px-2 rounded-lg bg-zinc-950/80 hover:bg-zinc-900 disabled:opacity-40 disabled:cursor-not-allowed border border-zinc-800/80 text-xs font-mono-num text-zinc-300 transition-colors"
-                  >
-                    -{amt}
-                  </button>
-                ))}
+              <div className="bg-zinc-950/70 border border-zinc-800/70 rounded-xl px-2.5 py-2">
+                <div className="text-[10px] text-zinc-500 uppercase tracking-wide">Active Burn</div>
+                <div className="text-xs font-semibold font-mono-num text-amber-300 mt-0.5">
+                  {stepBurnKcal} kcal
+                </div>
+              </div>
+              <div className="bg-zinc-950/70 border border-zinc-800/70 rounded-xl px-2.5 py-2">
+                <div className="text-[10px] text-zinc-500 uppercase tracking-wide">Walk Time</div>
+                <div className="text-xs font-semibold font-mono-num text-sky-300 mt-0.5">
+                  {stepTimeLabel}
+                </div>
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <label className="text-xs text-zinc-400 whitespace-nowrap">Set steps</label>
-              <NumericDraftInput
-                value={dayLog.steps}
-                onCommit={onSetExactSteps}
-                min={0}
-                max={100000}
-                allowDecimals={false}
-                className="w-24 bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-mono-num text-right text-zinc-100 focus:outline-none focus:border-emerald-500"
-              />
-            </div>
+            {!isLoggedIn ? (
+              <div className="bg-zinc-950/60 border border-zinc-800/70 rounded-xl p-3 space-y-2.5">
+                <div className="flex items-start gap-2 text-xs text-zinc-400">
+                  <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    Sign in to your VitaChow account to turn on live step tracking and sync your steps across devices.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenAccount}
+                  className="w-full py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors"
+                >
+                  Sign In to Track Steps
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Live Pedometer Status, Sensitivity & Keep Awake Controls */}
+                <div className="bg-zinc-950/60 border border-zinc-800/70 rounded-xl p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 text-zinc-300 min-w-0">
+                      {stepSensor.tracking && (
+                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {stepSensor.tracking
+                          ? stepSensor.cadenceSpm > 0
+                            ? `${stepSensor.paceLabel} · ${stepSensor.cadenceSpm} spm`
+                            : 'Motion sensor active — start walking'
+                          : stepSensor.permissionState === 'denied'
+                          ? 'Motion access blocked in browser settings'
+                          : stepSensor.awaitingTap
+                          ? 'Tap Allow Motion to start live pedometer'
+                          : stepSensor.supported
+                          ? 'Adaptive gait filter ready'
+                          : 'Motion sensor unavailable on this device'}
+                      </span>
+                    </span>
+                    {stepSensor.tracking && stepSensor.sessionSteps > 0 && (
+                      <span className="font-mono-num text-emerald-300 shrink-0">
+                        +{stepSensor.sessionSteps} live
+                      </span>
+                    )}
+                  </div>
+
+                  {stepSensor.awaitingTap && !stepSensor.tracking && (
+                    <button
+                      type="button"
+                      onClick={() => onStartStepTracking()}
+                      className="w-full py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors"
+                    >
+                      Allow Motion Access
+                    </button>
+                  )}
+
+                  {stepSensor.supported && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <div
+                        className="flex items-center gap-0.5 p-0.5 bg-zinc-900 border border-zinc-800 rounded-lg"
+                        role="group"
+                        aria-label="Step sensitivity"
+                      >
+                        {(
+                          [
+                            { id: 'gentle', label: 'Pocket' },
+                            { id: 'balanced', label: 'Balanced' },
+                            { id: 'active', label: 'Active' },
+                          ] as const
+                        ).map((mode) => (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            onClick={() => onSetStepSensitivity(mode.id)}
+                            className={`px-2 py-1 rounded-md text-[10px] font-medium transition-colors ${
+                              stepSensor.sensitivity === mode.id
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {mode.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {stepSensor.wakeLockSupported && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleStepWakeLock()}
+                          title="Keep screen awake while tracking steps"
+                          className={`px-2 py-1 rounded-lg border text-[10px] font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                            stepSensor.wakeLockActive
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                              : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                          }`}
+                        >
+                          <Sun className="w-3 h-3" />
+                          {stepSensor.wakeLockActive ? 'Awake On' : 'Keep Awake'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 bg-zinc-950/60 border border-zinc-800/70 rounded-lg px-2.5 py-1.5">
+                  <label className="text-[11px] text-zinc-400 whitespace-nowrap">
+                    Daily Step Goal
+                  </label>
+                  <NumericDraftInput
+                    value={stepGoal}
+                    onCommit={(nextGoal) => onUpdateProfile({ stepGoal: nextGoal })}
+                    min={500}
+                    max={100000}
+                    allowDecimals={false}
+                    className="w-20 bg-transparent text-xs font-mono-num text-right text-emerald-300 focus:outline-none"
+                  />
+                </div>
+              </>
+            )}
           </section>
         </div>
       </div>
