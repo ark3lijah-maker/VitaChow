@@ -260,6 +260,8 @@ export function FoodScannerView({
   const detectorTimerRef = useRef<number | null>(null);
 
   const [loggedToast, setLoggedToast] = useState<string | null>(null);
+  const usdaSearchCacheRef = useRef<Map<string, ScannerFoodResult[]>>(new Map());
+  const barcodeCacheRef = useRef<Map<string, ScannerFoodResult>>(new Map());
 
   useEffect(() => {
     setSelectedMeal(defaultMeal);
@@ -307,7 +309,7 @@ export function FoodScannerView({
     const reader = new FileReader();
     reader.onload = async () => {
       const rawUrl = String(reader.result || '');
-      const compressed = await compressImageToJpeg(rawUrl, 1280, 0.82, file.type || 'image/jpeg');
+      const compressed = await compressImageToJpeg(rawUrl, 896, 0.76, file.type || 'image/jpeg');
       setImagePreview(compressed.dataUrl);
       setImageMime(compressed.mimeType);
       setImageBase64(compressed.base64);
@@ -340,14 +342,14 @@ export function FoodScannerView({
     const video = mealVideoRef.current;
     const srcW = video.videoWidth || 800;
     const srcH = video.videoHeight || 600;
-    const scale = Math.min(1, 1280 / Math.max(srcW, srcH));
+    const scale = Math.min(1, 896 / Math.max(srcW, srcH));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(srcW * scale));
     canvas.height = Math.max(1, Math.round(srcH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
     setImagePreview(dataUrl);
     setImageMime('image/jpeg');
     setImageBase64(dataUrl.split(',')[1] || '');
@@ -455,6 +457,19 @@ export function FoodScannerView({
   const runUsdaSearch = async () => {
     const q = usdaQuery.trim();
     if (!q) return;
+    const cacheKey = q.toLowerCase();
+    const cachedItems = usdaSearchCacheRef.current.get(cacheKey);
+    if (cachedItems) {
+      setUsdaError(null);
+      setUsdaResults(cachedItems);
+      const initialWeights: Record<string, number> = {};
+      for (const item of cachedItems) {
+        initialWeights[item.id] = Math.max(1, item.servingGrams || 100);
+      }
+      setUsdaCustomGrams(initialWeights);
+      return;
+    }
+
     setUsdaError(null);
     setUsdaLoading(true);
     try {
@@ -466,6 +481,7 @@ export function FoodScannerView({
         return;
       }
       const items = (Array.isArray(data.items) ? data.items : []) as ScannerFoodResult[];
+      usdaSearchCacheRef.current.set(cacheKey, items);
       setUsdaResults(items);
       const initialWeights: Record<string, number> = {};
       for (const item of items) {
@@ -486,6 +502,16 @@ export function FoodScannerView({
       return;
     }
     setUpcInput(clean);
+    const cachedItem = barcodeCacheRef.current.get(clean);
+    if (cachedItem) {
+      setBarcodeError(null);
+      setBarcodeResult(cachedItem);
+      setBarcodeGrams(Math.max(1, cachedItem.servingGrams || 100));
+      setBarcodeServings(1);
+      setBarcodeMode(weightUnit);
+      return;
+    }
+
     setBarcodeError(null);
     setBarcodeLoading(true);
     try {
@@ -497,6 +523,7 @@ export function FoodScannerView({
         return;
       }
       const item = data.item as ScannerFoodResult;
+      barcodeCacheRef.current.set(clean, item);
       setBarcodeResult(item);
       setBarcodeGrams(Math.max(1, item.servingGrams || 100));
       setBarcodeServings(1);
@@ -558,14 +585,14 @@ export function FoodScannerView({
     const video = videoRef.current;
     const srcW = video.videoWidth || 640;
     const srcH = video.videoHeight || 480;
-    const scale = Math.min(1, 960 / Math.max(srcW, srcH));
+    const scale = Math.min(1, 768 / Math.max(srcW, srcH));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(srcW * scale));
     canvas.height = Math.max(1, Math.round(srcH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
     const base64 = dataUrl.split(',')[1];
     setBarcodeLoading(true);
     setBarcodeError(null);

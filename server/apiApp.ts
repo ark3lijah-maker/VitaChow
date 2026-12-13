@@ -15,9 +15,14 @@ import {
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
 const MAX_BASE64_LENGTH = 10 * 1024 * 1024; // ~7.5MB binary
 
-const OPENROUTER_MODELS = [
+const OPENROUTER_VISION_MODELS = [
   'google/gemma-4-31b-it:free',
   'nvidia/nemotron-3.5-super-vl:free',
+  'openrouter/free',
+];
+
+const OPENROUTER_TEXT_MODELS = [
+  'google/gemma-4-31b-it:free',
   'openrouter/free',
 ];
 
@@ -112,6 +117,8 @@ async function callOpenAiCompatibleJson(options: {
   imageBase64?: string;
   mimeType?: string;
   providerLabel: string;
+  timeoutMs?: number;
+  maxTokens?: number;
 }): Promise<Record<string, unknown>> {
   const userContent: Array<
     { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
@@ -127,6 +134,8 @@ async function callOpenAiCompatibleJson(options: {
 
   let lastStatus = 500;
   let lastError = `${options.providerLabel} request failed.`;
+  const timeoutMs = options.timeoutMs ?? 14000;
+  const maxTokens = options.maxTokens ?? 1800;
 
   for (const model of options.models) {
     try {
@@ -144,10 +153,10 @@ async function callOpenAiCompatibleJson(options: {
             { role: 'user', content: userContent },
           ],
           response_format: { type: 'json_object' },
-          temperature: 0.2,
-          max_tokens: 3200,
+          temperature: 0.1,
+          max_tokens: maxTokens,
         }),
-        signal: AbortSignal.timeout(35000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       const bodyText = await resp.text();
@@ -368,6 +377,7 @@ function mapUsdaFood(food: Record<string, unknown>): StandardizedFood {
 
 const microsSchema = {
   type: Type.OBJECT,
+  description: 'Only include non-zero micronutrients (> 0) for speed.',
   properties: {
     vitaminA: { type: Type.NUMBER, description: 'Vitamin A in mcg RAE.' },
     vitaminC: { type: Type.NUMBER, description: 'Vitamin C in mg.' },
@@ -388,12 +398,6 @@ const microsSchema = {
     zinc: { type: Type.NUMBER, description: 'Zinc in mg.' },
     sodium: { type: Type.NUMBER, description: 'Sodium in mg.' },
   },
-  required: [
-    'vitaminA', 'vitaminC', 'vitaminD', 'vitaminE', 'vitaminK',
-    'vitaminB1', 'vitaminB2', 'vitaminB3', 'vitaminB5', 'vitaminB6',
-    'folate', 'vitaminB12', 'calcium', 'magnesium', 'potassium',
-    'iron', 'zinc', 'sodium',
-  ],
 };
 
 const mealAnalysisSchema = {
@@ -462,6 +466,26 @@ interface IngredientAnalysis {
 }
 
 const usdaIngredientCache = new Map<string, { food: Record<string, unknown> | null; ts: number }>();
+const usdaSearchCache = new Map<string, { items: StandardizedFood[]; ts: number }>();
+const barcodeLookupCache = new Map<string, { item: StandardizedFood; ts: number }>();
+const mealAnalysisCache = new Map<string, { item: Record<string, unknown>; ts: number }>();
+let usdaRateLimitedUntil = 0;
+
+function normalizeLookupKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, val: T, maxEntries = 300) {
+  if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, val);
+}
 
 function reconcileAtwaterCalories(
   calories: number,
@@ -539,21 +563,27 @@ async function groundIngredientWithUsda(
   };
 
   try {
-    const cacheKey = usdaQuery.toLowerCase();
+    const cacheKey = normalizeLookupKey(usdaQuery);
     const cached = usdaIngredientCache.get(cacheKey);
     let bestFood: Record<string, unknown> | null = null;
 
-    if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+    if (cached && Date.now() - cached.ts < 1000 * 60 * 60) {
       bestFood = cached.food;
+    } else if (Date.now() < usdaRateLimitedUntil) {
+      return aiFallback;
     } else {
       const apiKey = process.env.USDA_API_KEY || 'DEMO_KEY';
       const url = new URL('https://api.nal.usda.gov/fdc/v1/foods/search');
       url.searchParams.set('api_key', apiKey);
       url.searchParams.set('query', usdaQuery);
       url.searchParams.set('dataType', 'Foundation,SR Legacy,Survey (FNDDS)');
-      url.searchParams.set('pageSize', '6');
+      url.searchParams.set('pageSize', '5');
 
-      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(4500) });
+      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(1800) });
+      if (resp.status === 429) {
+        usdaRateLimitedUntil = Date.now() + 60_000;
+        return aiFallback;
+      }
       if (resp.ok) {
         const data = (await resp.json()) as { foods?: Array<Record<string, unknown>> };
         const foods = data.foods || [];
@@ -586,7 +616,7 @@ async function groundIngredientWithUsda(
             bestFood = f;
           }
         }
-        usdaIngredientCache.set(cacheKey, { food: bestFood, ts: Date.now() });
+        setBoundedCache(usdaIngredientCache, cacheKey, { food: bestFood, ts: Date.now() }, 500);
       }
     }
 
@@ -787,6 +817,21 @@ export function registerApiRoutes(app: Express): void {
         }
       }
 
+      const mealCacheKey = !hasImage
+        ? `${normalizeLookupKey(cleanText)}|${dishCategory}|${[...prepStyles].sort().join(',')}|${knownWeightGrams}`
+        : null;
+      if (mealCacheKey) {
+        const cachedMeal = mealAnalysisCache.get(mealCacheKey);
+        if (cachedMeal && Date.now() - cachedMeal.ts < 1000 * 60 * 20) {
+          return res.json({
+            item: {
+              ...cachedMeal.item,
+              id: `ai_${Date.now()}`,
+            },
+          });
+        }
+      }
+
       const contextLines: string[] = [];
       if (dishCategory) contextLines.push(`Dish type: ${dishCategory}`);
       if (prepStyles.length > 0) contextLines.push(`Preparation / food style: ${prepStyles.join(', ')}`);
@@ -805,22 +850,22 @@ export function registerApiRoutes(app: Express): void {
           : '';
 
       const promptText = hasImage
-        ? `Examine this meal photo carefully using visual portion cues (plate/bowl dimensions, thickness, overlap, oil sheen, sauces, garnishes). Combine the visual evidence with any user-provided details below—ALWAYS treat the user's stated food types, ingredient swaps (e.g. turkey vs beef, cauliflower rice, almond milk, low-fat cheese), cooking method/oils, and exact g/oz weights as authoritative over ambiguous visual guesses. Decompose the meal into EVERY visible and likely hidden cooking ingredient with realistic cooked/edible gram weights, clean USDA SR Legacy search queries, and full USDA-calibrated calorie, macro, and 18-micronutrient profiles per ingredient.${contextBlock}`
-        : `Decompose this meal into EVERY individual ingredient (including cooking oil, butter, dressings, sauces, cheese, or garnishes) with realistic edible gram weights aligned to cooked/prepared weight. Provide both exact USDA FoodData Central search keywords (usdaQuery) and full USDA SR Legacy calibrated macro & all-18 micronutrient values for each ingredient's gram weight.${contextBlock}`;
+        ? `Examine this meal photo carefully using visual portion cues (plate/bowl dimensions, thickness, overlap, oil sheen, sauces, garnishes). Combine visual evidence with any user-provided details below—ALWAYS treat the user's stated food types, swaps, cooking method/oils, and exact g/oz weights as authoritative. Decompose the meal into EVERY visible and likely hidden cooking ingredient with realistic cooked/edible gram weights, clean USDA SR Legacy search queries, and USDA-calibrated calories, macros, and non-zero micronutrients per ingredient.${contextBlock}`
+        : `Decompose this meal into EVERY individual ingredient (including cooking oil, butter, dressings, sauces, cheese, or garnishes) with realistic edible gram weights aligned to cooked/prepared weight. Provide exact USDA FoodData Central search keywords (usdaQuery) and USDA-calibrated macros & non-zero micronutrients for each ingredient's gram weight.${contextBlock}`;
 
       const systemInstruction =
-        'You are a registered clinical dietitian and USDA FoodData Central food composition analyst. Always break multi-item meals into individual base ingredients using edible weight in grams (never round carelessly, account for cooked vs raw density and hidden cooking fats/sauces). When both a photo and user clarifications are provided, follow the user clarifications for ingredient identity, swaps, cooking method, and weights while using the photo for remaining visual components. Ensure macros match Atwater energy (4 kcal/g protein, 4 kcal/g net carbs, 2 kcal/g fiber, 9 kcal/g fat) and never return negative values.';
+        'You are a registered clinical dietitian and USDA FoodData Central food composition analyst. Break multi-item meals into individual base ingredients using edible weight in grams (account for cooked vs raw density and hidden cooking fats/sauces). Follow user clarifications over visual guesses. Ensure macros match Atwater energy (4 kcal/g protein, 4 kcal/g net carbs, 2 kcal/g fiber, 9 kcal/g fat) and keep notes concise (1 short sentence).';
 
-      const jsonSchemaInstruction = `Return ONLY a single valid JSON object with this exact structure (all numbers >= 0):
+      const jsonSchemaInstruction = `Return ONLY a single valid JSON object (all numbers >= 0; in "micros", ONLY include micronutrients > 0 and omit zeros to stay fast):
 {
   "name": "string (concise meal title)",
   "servingSize": "string (e.g. '1 plate (420g)')",
   "confidence": "high | medium | low",
-  "notes": "string (brief portion/cooking assumptions)",
+  "notes": "string (1 short sentence of portion/cooking assumptions)",
   "ingredients": [
     {
       "name": "string",
-      "usdaQuery": "string (clean 2-4 word USDA SR Legacy food name, e.g. 'chicken breast grilled', 'jasmine rice cooked', 'olive oil')",
+      "usdaQuery": "string (2-4 word USDA SR Legacy food name, e.g. 'chicken breast grilled', 'jasmine rice cooked', 'olive oil')",
       "grams": number,
       "calories": number,
       "protein": number,
@@ -842,25 +887,7 @@ export function registerApiRoutes(app: Express): void {
       type ProviderTask = () => Promise<Record<string, unknown>>;
       const providers: ProviderTask[] = [];
 
-      if (openrouterKey) {
-        providers.push(() =>
-          callOpenAiCompatibleJson({
-            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-            apiKey: openrouterKey,
-            models: OPENROUTER_MODELS,
-            extraHeaders: {
-              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
-              'X-Title': 'VitaChow',
-            },
-            systemInstruction: `${systemInstruction}\n\n${jsonSchemaInstruction}`,
-            userPrompt: promptText,
-            imageBase64: hasImage ? (imageBase64 as string) : undefined,
-            mimeType: hasImage ? (mimeType as string) : undefined,
-            providerLabel: 'OpenRouter',
-          })
-        );
-      }
-
+      // Prioritize Groq first for ultra-fast LPU inference (~0.6-1.5s), then Gemini/OpenRouter
       if (groqKey) {
         providers.push(() =>
           callOpenAiCompatibleJson({
@@ -872,6 +899,8 @@ export function registerApiRoutes(app: Express): void {
             imageBase64: hasImage ? (imageBase64 as string) : undefined,
             mimeType: hasImage ? (mimeType as string) : undefined,
             providerLabel: 'Groq',
+            timeoutMs: 10000,
+            maxTokens: 1800,
           })
         );
       }
@@ -894,7 +923,7 @@ export function registerApiRoutes(app: Express): void {
             model: 'gemini-4-hydrogen',
             contents: { parts },
             config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               systemInstruction,
               responseMimeType: 'application/json',
               responseSchema: mealAnalysisSchema,
@@ -908,6 +937,27 @@ export function registerApiRoutes(app: Express): void {
           }
           return JSON.parse(raw) as Record<string, unknown>;
         });
+      }
+
+      if (openrouterKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: openrouterKey,
+            models: hasImage ? OPENROUTER_VISION_MODELS : OPENROUTER_TEXT_MODELS,
+            extraHeaders: {
+              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
+              'X-Title': 'VitaChow',
+            },
+            systemInstruction: `${systemInstruction}\n\n${jsonSchemaInstruction}`,
+            userPrompt: promptText,
+            imageBase64: hasImage ? (imageBase64 as string) : undefined,
+            mimeType: hasImage ? (mimeType as string) : undefined,
+            providerLabel: 'OpenRouter',
+            timeoutMs: 14000,
+            maxTokens: 1800,
+          })
+        );
       }
 
       type ParsedMealResult = {
@@ -972,27 +1022,31 @@ export function registerApiRoutes(app: Express): void {
 
       const usdaVerifiedCount = groundedIngredients.filter((g) => g.source === 'usda_verified').length;
 
-      return res.json({
-        item: {
-          id: `ai_${Date.now()}`,
-          name: String(parsed.name || 'Analyzed Meal'),
-          servingSize: String(parsed.servingSize || `1 serving (${Math.round(totals.grams)}g)`),
-          servingGrams: Math.max(1, Math.round(totals.grams)),
-          calories: Math.max(0, Math.round(totals.calories)),
-          protein: Math.max(0, round1(totals.protein)),
-          carbs: Math.max(0, round1(totals.carbs)),
-          fat: Math.max(0, round1(totals.fat)),
-          fiber: Math.max(0, round1(totals.fiber)),
-          sugar: Math.max(0, round1(totals.sugar)),
-          micros: totals.micros,
-          source: 'ai',
-          confidence: parsed.confidence || 'high',
-          notes: parsed.notes || '',
-          ingredients: groundedIngredients,
-          usdaVerifiedCount,
-          totalIngredients: groundedIngredients.length,
-        },
-      });
+      const itemPayload = {
+        id: `ai_${Date.now()}`,
+        name: String(parsed.name || 'Analyzed Meal'),
+        servingSize: String(parsed.servingSize || `1 serving (${Math.round(totals.grams)}g)`),
+        servingGrams: Math.max(1, Math.round(totals.grams)),
+        calories: Math.max(0, Math.round(totals.calories)),
+        protein: Math.max(0, round1(totals.protein)),
+        carbs: Math.max(0, round1(totals.carbs)),
+        fat: Math.max(0, round1(totals.fat)),
+        fiber: Math.max(0, round1(totals.fiber)),
+        sugar: Math.max(0, round1(totals.sugar)),
+        micros: totals.micros,
+        source: 'ai',
+        confidence: parsed.confidence || 'high',
+        notes: parsed.notes || '',
+        ingredients: groundedIngredients,
+        usdaVerifiedCount,
+        totalIngredients: groundedIngredients.length,
+      };
+
+      if (mealCacheKey) {
+        setBoundedCache(mealAnalysisCache, mealCacheKey, { item: itemPayload, ts: Date.now() }, 200);
+      }
+
+      return res.json({ item: itemPayload });
     } catch (error) {
       console.error('AI meal analysis error:', error);
       const { status, message } = formatGeminiError(error, 'Failed to analyze meal.');
@@ -1028,25 +1082,6 @@ export function registerApiRoutes(app: Express): void {
       type BarcodeTask = () => Promise<Record<string, unknown>>;
       const providers: BarcodeTask[] = [];
 
-      if (openrouterKey) {
-        providers.push(() =>
-          callOpenAiCompatibleJson({
-            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-            apiKey: openrouterKey,
-            models: OPENROUTER_MODELS,
-            extraHeaders: {
-              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
-              'X-Title': 'VitaChow',
-            },
-            systemInstruction: 'You read product barcodes and return strict JSON: {"barcode":"digits"}.',
-            userPrompt: barcodePrompt,
-            imageBase64,
-            mimeType,
-            providerLabel: 'OpenRouter',
-          })
-        );
-      }
-
       if (groqKey) {
         providers.push(() =>
           callOpenAiCompatibleJson({
@@ -1058,6 +1093,8 @@ export function registerApiRoutes(app: Express): void {
             imageBase64,
             mimeType,
             providerLabel: 'Groq',
+            timeoutMs: 8000,
+            maxTokens: 120,
           })
         );
       }
@@ -1075,6 +1112,7 @@ export function registerApiRoutes(app: Express): void {
               ],
             },
             config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -1087,6 +1125,27 @@ export function registerApiRoutes(app: Express): void {
           });
           return JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
         });
+      }
+
+      if (openrouterKey) {
+        providers.push(() =>
+          callOpenAiCompatibleJson({
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: openrouterKey,
+            models: OPENROUTER_VISION_MODELS,
+            extraHeaders: {
+              'HTTP-Referer': process.env.APP_URL || 'https://vita-chow.vercel.app',
+              'X-Title': 'VitaChow',
+            },
+            systemInstruction: 'You read product barcodes and return strict JSON: {"barcode":"digits"}.',
+            userPrompt: barcodePrompt,
+            imageBase64,
+            mimeType,
+            providerLabel: 'OpenRouter',
+            timeoutMs: 12000,
+            maxTokens: 120,
+          })
+        );
       }
 
       let parsed: Record<string, unknown> | null = null;
@@ -1120,13 +1179,19 @@ export function registerApiRoutes(app: Express): void {
         return res.status(400).json({ error: 'Search query is required.' });
       }
 
+      const cacheKey = normalizeLookupKey(q);
+      const cached = usdaSearchCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 1000 * 60 * 15) {
+        return res.json({ items: cached.items });
+      }
+
       const apiKey = process.env.USDA_API_KEY || 'DEMO_KEY';
       const url = new URL('https://api.nal.usda.gov/fdc/v1/foods/search');
       url.searchParams.set('api_key', apiKey);
       url.searchParams.set('query', q);
       url.searchParams.set('pageSize', '15');
 
-      const resp = await fetch(url.toString());
+      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(4000) });
       if (!resp.ok) {
         const bodyText = await resp.text();
         return res.status(resp.status).json({
@@ -1139,6 +1204,7 @@ export function registerApiRoutes(app: Express): void {
 
       const data = (await resp.json()) as { foods?: Array<Record<string, unknown>> };
       const items = (data.foods || []).map(mapUsdaFood);
+      setBoundedCache(usdaSearchCache, cacheKey, { items, ts: Date.now() }, 200);
       return res.json({ items });
     } catch (error) {
       console.error('USDA search error:', error);
@@ -1154,6 +1220,11 @@ export function registerApiRoutes(app: Express): void {
         return res.status(400).json({ error: 'Enter a valid 6–14 digit UPC/EAN barcode.' });
       }
 
+      const cached = barcodeLookupCache.get(rawUpc);
+      if (cached && Date.now() - cached.ts < 1000 * 60 * 30) {
+        return res.json({ item: cached.item });
+      }
+
       const apiKey = process.env.USDA_API_KEY || 'DEMO_KEY';
       const usdaUrl = new URL('https://api.nal.usda.gov/fdc/v1/foods/search');
       usdaUrl.searchParams.set('api_key', apiKey);
@@ -1161,9 +1232,15 @@ export function registerApiRoutes(app: Express): void {
       usdaUrl.searchParams.set('dataType', 'Branded');
       usdaUrl.searchParams.set('pageSize', '10');
 
-      const usdaResp = await fetch(usdaUrl.toString());
-      if (usdaResp.ok) {
-        const usdaData = (await usdaResp.json()) as { foods?: Array<Record<string, unknown>> };
+      const [usdaSettled, offSettled] = await Promise.allSettled([
+        fetch(usdaUrl.toString(), { signal: AbortSignal.timeout(3500) }),
+        fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(rawUpc)}.json`, {
+          signal: AbortSignal.timeout(3500),
+        }),
+      ]);
+
+      if (usdaSettled.status === 'fulfilled' && usdaSettled.value.ok) {
+        const usdaData = (await usdaSettled.value.json()) as { foods?: Array<Record<string, unknown>> };
         const foods = usdaData.foods || [];
         const exact = foods.find((f) => {
           const gtin = String(f.gtinUpc || '').replace(/\D/g, '');
@@ -1171,15 +1248,14 @@ export function registerApiRoutes(app: Express): void {
         });
         const chosen = exact || foods[0];
         if (chosen) {
-          return res.json({ item: mapUsdaFood(chosen) });
+          const item = mapUsdaFood(chosen);
+          setBoundedCache(barcodeLookupCache, rawUpc, { item, ts: Date.now() }, 200);
+          return res.json({ item });
         }
       }
 
-      const offResp = await fetch(
-        `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(rawUpc)}.json`
-      );
-      if (offResp.ok) {
-        const offData = (await offResp.json()) as {
+      if (offSettled.status === 'fulfilled' && offSettled.value.ok) {
+        const offData = (await offSettled.value.json()) as {
           status?: number;
           product?: {
             product_name?: string;
@@ -1216,6 +1292,7 @@ export function registerApiRoutes(app: Express): void {
             source: 'openfoodfacts',
             upc: rawUpc,
           };
+          setBoundedCache(barcodeLookupCache, rawUpc, { item, ts: Date.now() }, 200);
           return res.json({ item });
         }
       }
